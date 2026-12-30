@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"ehang.io/nps/bridge"
 	"ehang.io/nps/lib/common"
@@ -21,7 +23,7 @@ type TunnelModeServer struct {
 	process process
 }
 
-//tcp|http|host
+// tcp|http|host
 func NewTunnelModeServer(process process, bridge NetBridge, task *file.Tunnel) *TunnelModeServer {
 	s := new(TunnelModeServer)
 	s.bridge = bridge
@@ -30,7 +32,7 @@ func NewTunnelModeServer(process process, bridge NetBridge, task *file.Tunnel) *
 	return s
 }
 
-//开始
+// 开始
 func (s *TunnelModeServer) Start() error { return runTask(s) }
 
 func (s *TunnelModeServer) prepare() (func() error, error) {
@@ -48,31 +50,49 @@ func (s *TunnelModeServer) prepare() (func() error, error) {
 	})
 }
 
-//web管理方式
+// web管理方式
 type WebServer struct {
 	BaseServer
 }
 
-//开始
+// 开始
 func (s *WebServer) Start() error {
 	p, _ := beego.AppConfig.Int("web_port")
 	if p == 0 {
 		stop := make(chan struct{})
 		<-stop
 	}
+	username, password := beego.AppConfig.String("web_username"), beego.AppConfig.String("web_password")
+	switch {
+	case strings.TrimSpace(username) == "" || strings.TrimSpace(password) == "":
+		logs.Warn("Web administrator login is disabled. Set web_username and web_password in nps.conf.")
+	case username == "admin" && password == "123":
+		logs.Warn("Replace the legacy example Web administrator password before granting remote access.")
+	}
+	secure, _ := beego.AppConfig.Bool("web_open_ssl")
+	if secure {
+		beego.BConfig.Listen.EnableHTTPS = true
+	}
 	beego.BConfig.WebConfig.Session.SessionOn = true
+	beego.BConfig.WebConfig.Session.SessionDisableHTTPOnly = false
+	beego.BConfig.WebConfig.Session.SessionEnableSidInURLQuery = false
 	beego.SetStaticPath(beego.AppConfig.String("web_base_url")+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
 	beego.SetViewsPath(filepath.Join(common.GetRunPath(), "web", "views"))
 	err := errors.New("Web management startup failure ")
 	var l net.Listener
 	if l, err = connection.GetWebManagerListener(); err == nil {
 		beego.InitBeforeHTTPRun()
-		if beego.AppConfig.String("web_open_ssl") == "true" {
+		web := &http.Server{
+			Handler:           beego.BeeApp.Handlers,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       90 * time.Second,
+		}
+		if secure {
 			keyPath := beego.AppConfig.String("web_key_file")
 			certPath := beego.AppConfig.String("web_cert_file")
-			err = http.ServeTLS(l, beego.BeeApp.Handlers, certPath, keyPath)
+			err = web.ServeTLS(l, certPath, keyPath)
 		} else {
-			err = http.Serve(l, beego.BeeApp.Handlers)
+			err = web.Serve(l)
 		}
 	} else {
 		logs.Error(err)
@@ -84,7 +104,7 @@ func (s *WebServer) Close() error {
 	return nil
 }
 
-//new
+// new
 func NewWebServer(bridge *bridge.Bridge) *WebServer {
 	s := new(WebServer)
 	s.bridge = bridge
@@ -93,7 +113,7 @@ func NewWebServer(bridge *bridge.Bridge) *WebServer {
 
 type process func(c *conn.Conn, s *TunnelModeServer) error
 
-//tcp proxy
+// tcp proxy
 func ProcessTunnel(c *conn.Conn, s *TunnelModeServer) error {
 	targetAddr, err := s.task.Target.GetRandomTarget()
 	if err != nil {
@@ -104,7 +124,7 @@ func ProcessTunnel(c *conn.Conn, s *TunnelModeServer) error {
 	return s.DealClient(c, s.task.Client, targetAddr, nil, common.CONN_TCP, nil, s.task.Flow, s.task.Target.LocalProxy)
 }
 
-//http proxy
+// http proxy
 func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 	_, addr, rb, err, r := c.GetHost()
 	if err != nil {

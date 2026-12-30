@@ -54,6 +54,13 @@ The default configuration file of nps use 80，443，8080，8024 ports
 
 8024 for net bridge port, to communicate between server and client
 
+Before starting the service, set a unique `web_password` in the installed
+`conf/nps.conf`, or keep the supplied placeholder and set
+`NPS_WEB_PASSWORD` in the service environment. An empty value disables
+administrator password login. The sample configuration binds management to
+loopback. Use an SSH tunnel for remote administration. If you use client
+configuration mode, set a separate `public_vkey` or `NPS_PUBLIC_VKEY`.
+
 - start up
 
 For linux、darwin ```sudo nps start```
@@ -64,8 +71,8 @@ For windows, run cmd as administrator and enter the program directory ```nps.exe
 
 **If you don't find it started successfully, you can check the log (Windows log files are located in the current running directory, linux and darwin are located in /var/log/nps.log).**
 
-- Access server IP:web service port (default is 8080).
-- Login with username and password (default is admin/123, must be modified when officially used).
+- Open `http://127.0.0.1:8080` on the server or through your tunnel.
+- Sign in as `admin` with the password you configured. Existing installations retain their settings. Rotate old sample credentials before enabling remote access.
 - Create a client.
 
 ### Client connection
