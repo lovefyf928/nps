@@ -49,15 +49,12 @@ p=2
 }
 
 func TestDealCommon(t *testing.T) {
-	s := `server=127.0.0.1:8284
-tp=tcp
-vkey=123`
-	f := new(CommonConfig)
-	f.Server = "127.0.0.1:8284"
-	f.Tp = "tcp"
-	f.VKey = "123"
-	if c := dealCommon(s); *c != *f {
-		t.Fail()
+	c := dealCommon("server_addr=127.0.0.1:8284\nconn_type=tcp\nvkey=123\nrate_limit=256\nmax_conn=4")
+	if c.Server != "127.0.0.1:8284" || c.Tp != "tcp" || c.VKey != "123" {
+		t.Fatalf("unexpected server or transport: %s %s", c.Server, c.Tp)
+	}
+	if c.Client == nil || c.Client.Cnf == nil || c.Client.RateLimit != 256 || c.Client.MaxConn != 4 {
+		t.Fatal("client limits were not parsed")
 	}
 }
 

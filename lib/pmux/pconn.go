@@ -21,19 +21,18 @@ func newPortConn(conn net.Conn, rs []byte, readMore bool) *PortConn {
 }
 
 func (pConn *PortConn) Read(b []byte) (n int, err error) {
-	if len(b) < len(pConn.rs)-pConn.start {
-		defer func() {
-			pConn.start = pConn.start + len(b)
-		}()
-		return copy(b, pConn.rs), nil
+	if len(b) == 0 {
+		return 0, nil
 	}
 	if pConn.start < len(pConn.rs) {
-		defer func() {
-			pConn.start = len(pConn.rs)
-		}()
 		n = copy(b, pConn.rs[pConn.start:])
-		if !pConn.readMore {
-			return
+		pConn.start += n
+		if pConn.start == len(pConn.rs) {
+			pConn.rs = nil
+			pConn.start = 0
+		}
+		if n == len(b) || !pConn.readMore {
+			return n, nil
 		}
 	}
 	var n2 = 0
