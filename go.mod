@@ -30,4 +30,6 @@ require (
 	golang.org/x/sys v0.0.0-20210403161142-5e06dd20ab57 // indirect
 )
 
+replace ehang.io/nps-mux => ./third_party/nps-mux
+
 replace github.com/astaxie/beego => github.com/exfly/beego v1.12.0-export-init

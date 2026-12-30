@@ -6,150 +6,86 @@ import (
 	"io"
 )
 
-type basePackager struct {
-	buf []byte
-	// buf contain the mux protocol struct binary data, we copy data to buf firstly.
-	// replace binary.Read/Write method, it may use reflect shows slowly.
-	// also reduce conn.Read/Write calls which use syscall.
-	// due to our test, conn.Write method reduce by two-thirds CPU times,
-	// conn.Write method has 20% reduction of the CPU times,
-	// totally provides more than twice of the CPU performance improvement.
-	length  uint16
-	content []byte
-}
-
-func (Self *basePackager) Set(content []byte) (err error) {
-	Self.reset()
-	if content != nil {
-		n := len(content)
-		if n == 0 {
-			err = errors.New("mux:packer: newpack content is zero length")
-		}
-		if n > maximumSegmentSize {
-			err = errors.New("mux:packer: newpack content segment too large")
-			return
-		}
-		Self.content = Self.content[:n]
-		copy(Self.content, content)
-	} else {
-		err = errors.New("mux:packer: newpack content is nil")
-	}
-	Self.setLength()
-	return
-}
-
-func (Self *basePackager) Pack(writer io.Writer) (err error) {
-	binary.LittleEndian.PutUint16(Self.buf[5:7], Self.length)
-	_, err = writer.Write(Self.buf[:7])
-	if err != nil {
-		return
-	}
-	_, err = writer.Write(Self.content[:Self.length])
-	return
-}
-
-func (Self *basePackager) UnPack(reader io.Reader) (n uint16, err error) {
-	Self.reset()
-	l, err := io.ReadFull(reader, Self.buf[5:7])
-	if err != nil {
-		return
-	}
-	n += uint16(l)
-	Self.length = binary.LittleEndian.Uint16(Self.buf[5:7])
-	if int(Self.length) > cap(Self.content) {
-		err = errors.New("mux:packer: unpack err, content length too large")
-		return
-	}
-	if Self.length > maximumSegmentSize {
-		err = errors.New("mux:packer: unpack content segment too large")
-		return
-	}
-	Self.content = Self.content[:int(Self.length)]
-	l, err = io.ReadFull(reader, Self.content)
-	n += uint16(l)
-	return
-}
-
-func (Self *basePackager) setLength() {
-	Self.length = uint16(len(Self.content))
-	return
-}
-
-func (Self *basePackager) reset() {
-	Self.length = 0
-	Self.content = Self.content[:0] // reset length
-}
-
+// The wire format is unchanged: flag, little endian stream ID, followed by
+// either a window update or a length-prefixed payload for the data flags.
 type muxPackager struct {
-	flag   uint8
-	id     int32
-	window uint64
-	basePackager
+	header  [13]byte
+	flag    uint8
+	id      int32
+	window  uint64
+	content []byte
+	next    *muxPackager
 }
 
-func (Self *muxPackager) Set(flag uint8, id int32, content interface{}) (err error) {
-	Self.buf = windowBuff.Get()
-	Self.flag = flag
-	Self.id = id
+func (p *muxPackager) Set(flag uint8, id int32, data interface{}) error {
+	p.flag, p.id = flag, id
 	switch flag {
 	case muxPingFlag, muxPingReturn, muxNewMsg, muxNewMsgPart:
-		Self.content = windowBuff.Get()
-		err = Self.basePackager.Set(content.([]byte))
+		b := data.([]byte)
+		if len(b) == 0 || len(b) > maximumSegmentSize {
+			return errors.New("mux: invalid segment size")
+		}
+		p.content = windowBuff.Get()[:len(b)]
+		copy(p.content, b)
 	case muxMsgSendOk:
-		// MUX_MSG_SEND_OK contains one data
-		Self.window = content.(uint64)
+		p.window = data.(uint64)
 	}
-	return
+	return nil
 }
 
-func (Self *muxPackager) Pack(writer io.Writer) (err error) {
-	Self.buf = Self.buf[0:13]
-	Self.buf[0] = byte(Self.flag)
-	binary.LittleEndian.PutUint32(Self.buf[1:5], uint32(Self.id))
-	switch Self.flag {
-	case muxNewMsg, muxNewMsgPart, muxPingFlag, muxPingReturn:
-		err = Self.basePackager.Pack(writer)
-		windowBuff.Put(Self.content)
+func (p *muxPackager) Pack(w io.Writer) error {
+	p.header[0] = p.flag
+	binary.LittleEndian.PutUint32(p.header[1:5], uint32(p.id))
+	size := 5
+	switch p.flag {
+	case muxPingFlag, muxPingReturn, muxNewMsg, muxNewMsgPart:
+		size = 7
+		binary.LittleEndian.PutUint16(p.header[5:7], uint16(len(p.content)))
 	case muxMsgSendOk:
-		binary.LittleEndian.PutUint64(Self.buf[5:13], Self.window)
-		_, err = writer.Write(Self.buf[:13])
-	default:
-		_, err = writer.Write(Self.buf[:5])
+		size = 13
+		binary.LittleEndian.PutUint64(p.header[5:13], p.window)
 	}
-	windowBuff.Put(Self.buf)
-	return
+	if _, err := w.Write(p.header[:size]); err != nil {
+		return err
+	}
+	if len(p.content) != 0 {
+		_, err := w.Write(p.content)
+		return err
+	}
+	return nil
 }
 
-func (Self *muxPackager) UnPack(reader io.Reader) (n uint16, err error) {
-	Self.buf = windowBuff.Get()
-	Self.buf = Self.buf[0:13]
-	l, err := io.ReadFull(reader, Self.buf[:5])
-	if err != nil {
-		return
+func (p *muxPackager) UnPack(r io.Reader) (uint16, error) {
+	if _, err := io.ReadFull(r, p.header[:5]); err != nil {
+		return 0, err
 	}
-	n += uint16(l)
-	Self.flag = uint8(Self.buf[0])
-	Self.id = int32(binary.LittleEndian.Uint32(Self.buf[1:5]))
-	switch Self.flag {
-	case muxNewMsg, muxNewMsgPart, muxPingFlag, muxPingReturn:
-		var m uint16
-		Self.content = windowBuff.Get() // need Get a window buf from pool
-		m, err = Self.basePackager.UnPack(reader)
-		n += m
+	p.flag = p.header[0]
+	p.id = int32(binary.LittleEndian.Uint32(p.header[1:5]))
+	switch p.flag {
+	case muxPingFlag, muxPingReturn, muxNewMsg, muxNewMsgPart:
+		if _, err := io.ReadFull(r, p.header[5:7]); err != nil {
+			return 0, err
+		}
+		n := binary.LittleEndian.Uint16(p.header[5:7])
+		if n == 0 || n > maximumSegmentSize {
+			return 0, errors.New("mux: invalid segment size")
+		}
+		p.content = windowBuff.Get()[:n]
+		_, err := io.ReadFull(r, p.content)
+		return n + 7, err
 	case muxMsgSendOk:
-		l, err = io.ReadFull(reader, Self.buf[5:13])
-		Self.window = binary.LittleEndian.Uint64(Self.buf[5:13])
-		n += uint16(l) // uint64
+		if _, err := io.ReadFull(r, p.header[5:13]); err != nil {
+			return 0, err
+		}
+		p.window = binary.LittleEndian.Uint64(p.header[5:13])
+		return 13, nil
 	}
-	windowBuff.Put(Self.buf)
-	return
+	return 5, nil
 }
 
-func (Self *muxPackager) reset() {
-	Self.id = 0
-	Self.flag = 0
-	Self.length = 0
-	Self.content = nil
-	Self.window = 0
-	Self.buf = nil
+func (p *muxPackager) reset() {
+	if p.content != nil {
+		windowBuff.Put(p.content)
+	}
+	p.content, p.next = nil, nil
 }

@@ -1,8 +1,8 @@
 package nps_mux
 
 import (
+	"bufio"
 	"errors"
-	"io"
 	"log"
 	"math"
 	"net"
@@ -28,27 +28,21 @@ const (
 )
 
 type Mux struct {
-	latency uint64 // we store latency in bits, but it's float64
-	net.Listener
+	latency            uint64 // we store latency in bits, but it's float64
 	conn               net.Conn
 	connMap            *connMap
-	newConnCh          chan *conn
 	id                 int32
 	closeChan          chan struct{}
-	IsClose            bool
+	closed             uint32
 	counter            *latencyCounter
 	bw                 *bandwidth
-	pingCh             chan []byte
 	pingCheckTime      uint32 // we check the ping per 5s
 	pingCheckThreshold uint32
-	connType           string
 	writeQueue         priorityQueue
 	newConnQueue       connQueue
 }
 
 func NewMux(c net.Conn, connType string, pingCheckThreshold int) *Mux {
-	//c.(*net.TCPConn).SetReadBuffer(0)
-	//c.(*net.TCPConn).SetWriteBuffer(0)
 	fd, err := getConnFd(c)
 	if err != nil {
 		log.Println(err)
@@ -67,311 +61,222 @@ func NewMux(c net.Conn, connType string, pingCheckThreshold int) *Mux {
 		conn:               c,
 		connMap:            NewConnMap(),
 		id:                 0,
-		closeChan:          make(chan struct{}, 1),
-		newConnCh:          make(chan *conn),
+		closeChan:          make(chan struct{}),
 		bw:                 NewBandwidth(fd),
-		IsClose:            false,
-		connType:           connType,
-		pingCh:             make(chan []byte),
 		pingCheckThreshold: checkThreshold,
 		counter:            newLatencyCounter(),
 	}
 	m.writeQueue.New()
 	m.newConnQueue.New()
-	//read session by flag
-	m.readSession()
-	//ping
-	m.ping()
-	m.writeSession()
+	go m.readSession()
+	go m.ping()
+	go m.writeSession()
 	return m
 }
 
-func (s *Mux) NewConn() (*conn, error) {
-	if s.IsClose {
-		return nil, errors.New("the mux has closed")
+// IsClosed can be called while another goroutine is closing the transport.
+func (s *Mux) IsClosed() bool {
+	select {
+	case <-s.closeChan:
+		return true
+	default:
+		return false
 	}
-	conn := NewConn(s.getId(), s)
-	//it must be Set before send
-	s.connMap.Set(conn.connId, conn)
-	s.sendInfo(muxNewConn, conn.connId, nil)
-	//Set a timer timeout 120 second
-	timer := time.NewTimer(time.Minute * 2)
+}
+
+var errClosed = errors.New("the mux has closed")
+
+func (s *Mux) NewConn() (*conn, error) {
+	if s.IsClosed() {
+		return nil, errClosed
+	}
+	c := NewConn(s.getId(), s)
+	if !s.connMap.Set(c.connId, c) {
+		return nil, errClosed
+	}
+	s.sendInfo(muxNewConn, c.connId, nil)
+	timer := time.NewTimer(2 * time.Minute)
 	defer timer.Stop()
 	select {
-	case <-conn.connStatusOkCh:
-		return conn, nil
+	case ok := <-c.ready:
+		if ok {
+			return c, nil
+		}
 	case <-timer.C:
+	case <-s.closeChan:
+		c.Close()
+		return nil, errClosed
 	}
-	return nil, errors.New("create connection fail，the server refused the connection")
+	c.Close()
+	return nil, errors.New("mux: stream open refused or timed out")
 }
 
 func (s *Mux) Accept() (net.Conn, error) {
-	if s.IsClose {
-		return nil, errors.New("accpet error,the mux has closed")
+	for {
+		c := s.newConnQueue.Pop()
+		if c == nil {
+			return nil, errClosed
+		}
+		if c.closed() {
+			continue
+		}
+		s.sendInfo(muxNewConnOk, c.connId, nil)
+		return c, nil
 	}
-	conn := <-s.newConnCh
-	if conn == nil {
-		return nil, errors.New("accpet error,the conn has closed")
-	}
-	return conn, nil
 }
 
-func (s *Mux) Addr() net.Addr {
-	return s.conn.LocalAddr()
-}
+func (s *Mux) Addr() net.Addr { return s.conn.LocalAddr() }
 
 func (s *Mux) sendInfo(flag uint8, id int32, data interface{}) {
-	if s.IsClose {
+	if s.IsClosed() {
 		return
 	}
-	var err error
-	pack := muxPack.Get()
-	err = pack.Set(flag, id, data)
-	if err != nil {
-		muxPack.Put(pack)
-		log.Println("mux: New Pack err", err)
-		_ = s.Close()
+	p := muxPack.Get()
+	if err := p.Set(flag, id, data); err != nil {
+		muxPack.Put(p)
+		s.Close()
 		return
 	}
-	s.writeQueue.Push(pack)
-	return
+	if !s.writeQueue.Push(p) {
+		muxPack.Put(p)
+	}
 }
 
+// Batch only frames that are ready now. A lone request is flushed immediately
+// and a busy tunnel uses fewer writes without adding a timer to the hot path.
 func (s *Mux) writeSession() {
-	go func() {
-		for {
-			if s.IsClose {
-				break
-			}
-			pack := s.writeQueue.Pop()
-			if s.IsClose {
-				break
-			}
-			//if pack.flag == muxNewMsg || pack.flag == muxNewMsgPart {
-			//	if pack.length >= 100 {
-			//		log.Println("write session id", pack.id, "\n", string(pack.content[:100]))
-			//	} else {
-			//		log.Println("write session id", pack.id, "\n", string(pack.content[:pack.length]))
-			//	}
-			//}
-			err := pack.Pack(s.conn)
-			muxPack.Put(pack)
-			if err != nil {
-				log.Println("mux: Pack err", err)
-				_ = s.Close()
-				break
-			}
+	defer s.Close()
+	w := bufio.NewWriterSize(s.conn, 32<<10)
+	for {
+		p := s.writeQueue.Pop(true)
+		if p == nil {
+			return
 		}
-	}()
+		for i := 0; p != nil; i++ {
+			err := p.Pack(w)
+			muxPack.Put(p)
+			if err != nil {
+				return
+			}
+			if i == 31 {
+				break
+			}
+			p = s.writeQueue.Pop(false)
+		}
+		if w.Flush() != nil {
+			return
+		}
+	}
 }
 
 func (s *Mux) ping() {
-	go func() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
 		now, _ := time.Now().UTC().MarshalText()
 		s.sendInfo(muxPingFlag, muxPing, now)
-		// send the ping flag and Get the latency first
-		ticker := time.NewTicker(time.Second * 5)
-		defer ticker.Stop()
-		for {
-			if s.IsClose {
-				break
-			}
-			select {
-			case <-ticker.C:
-			}
-			if atomic.LoadUint32(&s.pingCheckTime) > s.pingCheckThreshold {
-				log.Println("mux: ping time out, checktime", s.pingCheckTime, "threshold", s.pingCheckThreshold)
-				_ = s.Close()
-				// more than limit times not receive the ping return package,
-				// mux conn is damaged, maybe a packet drop, close it
-				break
-			}
-			now, _ = time.Now().UTC().MarshalText()
-			s.sendInfo(muxPingFlag, muxPing, now)
-			atomic.AddUint32(&s.pingCheckTime, 1)
+		select {
+		case <-s.closeChan:
+			return
+		case <-ticker.C:
 		}
-		return
-	}()
-
-	go func() {
-		var now time.Time
-		var data []byte
-		for {
-			if s.IsClose {
-				break
-			}
-			select {
-			case data = <-s.pingCh:
-				atomic.StoreUint32(&s.pingCheckTime, 0)
-			case <-s.closeChan:
-				break
-			}
-			_ = now.UnmarshalText(data)
-			latency := time.Now().UTC().Sub(now).Seconds()
-			if latency > 0 {
-				atomic.StoreUint64(&s.latency, math.Float64bits(s.counter.Latency(latency)))
-				// convert float64 to bits, store it atomic
-				//log.Println("ping", math.Float64frombits(atomic.LoadUint64(&s.latency)))
-			}
-			if cap(data) > 0 && !s.IsClose {
-				windowBuff.Put(data)
-			}
+		if atomic.AddUint32(&s.pingCheckTime, 1) > s.pingCheckThreshold+1 {
+			s.Close()
+			return
 		}
-	}()
+	}
 }
 
 func (s *Mux) readSession() {
-	go func() {
-		var connection *conn
-		for {
-			if s.IsClose {
-				break
-			}
-			connection = s.newConnQueue.Pop()
-			if s.IsClose {
-				break // make sure that is closed
-			}
-			s.connMap.Set(connection.connId, connection) //it has been Set before send ok
-			s.newConnCh <- connection
-			s.sendInfo(muxNewConnOk, connection.connId, nil)
+	defer s.Close()
+	if s.bw.fd != nil {
+		defer s.bw.fd.Close()
+	}
+	r := bufio.NewReaderSize(s.conn, 32<<10)
+	var p muxPackager
+	for !s.IsClosed() {
+		s.bw.StartRead()
+		n, err := p.UnPack(r)
+		if err != nil {
+			p.reset()
+			return
 		}
-	}()
-	go func() {
-		var pack *muxPackager
-		var l uint16
-		var err error
-		for {
-			if s.IsClose {
-				return
-			}
-			pack = muxPack.Get()
-			s.bw.StartRead()
-			if l, err = pack.UnPack(s.conn); err != nil {
-				log.Println("mux: read session unpack from connection err", err)
-				_ = s.Close()
-				break
-			}
-			s.bw.SetCopySize(l)
-			//if pack.flag == muxNewMsg || pack.flag == muxNewMsgPart {
-			//	if pack.length >= 100 {
-			//		log.Printf("read session id %d pointer %p\n%v", pack.id, pack.content, string(pack.content[:100]))
-			//	} else {
-			//		log.Printf("read session id %d pointer %p\n%v", pack.id, pack.content, string(pack.content[:pack.length]))
-			//	}
-			//}
-			switch pack.flag {
-			case muxNewConn: //New connection
-				connection := NewConn(pack.id, s)
-				s.newConnQueue.Push(connection)
-				continue
-			case muxPingFlag: //ping
-				s.sendInfo(muxPingReturn, muxPing, pack.content)
-				windowBuff.Put(pack.content)
-				continue
-			case muxPingReturn:
-				s.pingCh <- pack.content
-				continue
-			}
-			if connection, ok := s.connMap.Get(pack.id); ok && !connection.isClose {
-				switch pack.flag {
-				case muxNewMsg, muxNewMsgPart: //New msg from remote connection
-					err = s.newMsg(connection, pack)
-					if err != nil {
-						log.Println("mux: read session connection New msg err", err)
-						_ = connection.Close()
-					}
-					continue
-				case muxNewConnOk: //connection ok
-					connection.connStatusOkCh <- struct{}{}
-					continue
-				case muxNewConnFail:
-					connection.connStatusFailCh <- struct{}{}
-					continue
-				case muxMsgSendOk:
-					if connection.isClose {
-						continue
-					}
-					connection.sendWindow.SetSize(pack.window)
-					continue
-				case muxConnClose: //close the connection
-					connection.closingFlag = true
-					connection.receiveWindow.Stop() // close signal to receive window
-					continue
-				}
-			} else if pack.flag == muxConnClose {
-				continue
-			}
-			muxPack.Put(pack)
-		}
-	}()
+		s.bw.SetCopySize(n)
+		s.dispatch(&p)
+		p.reset()
+	}
 }
 
-func (s *Mux) newMsg(connection *conn, pack *muxPackager) (err error) {
-	if connection.isClose {
-		err = io.ErrClosedPipe
+func (s *Mux) dispatch(p *muxPackager) {
+	switch p.flag {
+	case muxNewConn:
+		c := NewConn(p.id, s)
+		if s.connMap.Set(c.connId, c) {
+			s.newConnQueue.Push(c)
+		} else {
+			s.sendInfo(muxNewConnFail, p.id, nil)
+		}
+		return
+	case muxPingFlag:
+		s.sendInfo(muxPingReturn, muxPing, p.content)
+		return
+	case muxPingReturn:
+		atomic.StoreUint32(&s.pingCheckTime, 0)
+		var then time.Time
+		if then.UnmarshalText(p.content) == nil {
+			if latency := time.Since(then).Seconds(); latency > 0 {
+				atomic.StoreUint64(&s.latency, math.Float64bits(s.counter.Latency(latency)))
+			}
+		}
 		return
 	}
-	//insert into queue
-	if pack.flag == muxNewMsgPart {
-		err = connection.receiveWindow.Write(pack.content, pack.length, true, pack.id)
+	c, ok := s.connMap.Get(p.id)
+	if !ok || c.closed() {
+		return
 	}
-	if pack.flag == muxNewMsg {
-		err = connection.receiveWindow.Write(pack.content, pack.length, false, pack.id)
+	switch p.flag {
+	case muxNewMsg, muxNewMsgPart:
+		// Ownership of the payload moves to the receive window until read.
+		data := p.content
+		p.content = nil
+		c.receiveWindow.Write(data, uint16(len(data)), p.flag == muxNewMsgPart, p.id)
+	case muxNewConnOk, muxNewConnFail:
+		select {
+		case c.ready <- p.flag == muxNewConnOk:
+		default:
+		}
+	case muxMsgSendOk:
+		c.sendWindow.SetSize(p.window)
+	case muxConnClose:
+		c.sendWindow.CloseWindow()
+		c.receiveWindow.Stop()
 	}
-	return
 }
 
-func (s *Mux) Close() (err error) {
-	if s.IsClose {
-		return errors.New("the mux has closed")
+func (s *Mux) Close() error {
+	if !atomic.CompareAndSwapUint32(&s.closed, 0, 1) {
+		return nil
 	}
-	s.IsClose = true
-	log.Println("close mux")
-	s.connMap.Close()
-	//s.connMap = nil
-	s.closeChan <- struct{}{}
-	close(s.newConnCh)
-	// while target host close socket without finish steps, conn.Close method maybe blocked
-	// and tcp status change to CLOSE WAIT or TIME WAIT, so we close it in other goroutine
-	_ = s.conn.SetDeadline(time.Now().Add(time.Second * 5))
-	go s.conn.Close()
-	s.release()
-	return
-}
-
-func (s *Mux) release() {
-	for {
-		pack := s.writeQueue.TryPop()
-		if pack == nil {
-			break
-		}
-		if pack.basePackager.content != nil {
-			windowBuff.Put(pack.basePackager.content)
-		}
-		muxPack.Put(pack)
-	}
-	for {
-		connection := s.newConnQueue.TryPop()
-		if connection == nil {
-			break
-		}
-		connection = nil
-	}
+	close(s.closeChan)
 	s.writeQueue.Stop()
 	s.newConnQueue.Stop()
+	s.connMap.Close()
+	return s.conn.Close()
 }
 
-//Get New connId as unique flag
-func (s *Mux) getId() (id int32) {
-	//Avoid going beyond the scope
-	if (math.MaxInt32 - s.id) < 10000 {
-		atomic.StoreInt32(&s.id, 0)
+func (s *Mux) getId() int32 {
+	for {
+		last := atomic.LoadInt32(&s.id)
+		next := last + 1
+		if next <= 0 {
+			next = 1
+		}
+		if atomic.CompareAndSwapInt32(&s.id, last, next) {
+			if _, used := s.connMap.Get(next); !used {
+				return next
+			}
+		}
 	}
-	id = atomic.AddInt32(&s.id, 1)
-	if _, ok := s.connMap.Get(id); ok {
-		return s.getId()
-	}
-	return
 }
 
 type bandwidth struct {

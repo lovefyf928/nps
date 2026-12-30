@@ -1,53 +1,46 @@
 package nps_mux
 
-import (
-	"sync"
-)
+import "sync"
 
 type connMap struct {
-	cMap map[int32]*conn
-	//closeCh chan struct{}
-	sync.RWMutex
+	mu      sync.RWMutex
+	streams map[int32]*conn
 }
 
 func NewConnMap() *connMap {
-	cMap := &connMap{
-		cMap: make(map[int32]*conn),
+	return &connMap{streams: make(map[int32]*conn)}
+}
+
+func (m *connMap) Get(id int32) (*conn, bool) {
+	m.mu.RLock()
+	c, ok := m.streams[id]
+	m.mu.RUnlock()
+	return c, ok
+}
+
+// Never publish a stream after the map is closed.
+func (m *connMap) Set(id int32, c *conn) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.streams == nil || m.streams[id] != nil {
+		return false
 	}
-	return cMap
+	m.streams[id] = c
+	return true
 }
 
-func (s *connMap) Size() (n int) {
-	s.RLock()
-	n = len(s.cMap)
-	s.RUnlock()
-	return
-}
-
-func (s *connMap) Get(id int32) (*conn, bool) {
-	s.RLock()
-	v, ok := s.cMap[id]
-	s.RUnlock()
-	if ok && v != nil {
-		return v, true
-	}
-	return nil, false
-}
-
-func (s *connMap) Set(id int32, v *conn) {
-	s.Lock()
-	s.cMap[id] = v
-	s.Unlock()
-}
-
-func (s *connMap) Close() {
-	for _, v := range s.cMap {
-		_ = v.Close() // close all the connections in the mux
+func (m *connMap) Close() {
+	m.mu.Lock()
+	active := m.streams
+	m.streams = nil
+	m.mu.Unlock()
+	for _, c := range active {
+		c.Close()
 	}
 }
 
-func (s *connMap) Delete(id int32) {
-	s.Lock()
-	delete(s.cMap, id)
-	s.Unlock()
+func (m *connMap) Delete(id int32) {
+	m.mu.Lock()
+	delete(m.streams, id)
+	m.mu.Unlock()
 }

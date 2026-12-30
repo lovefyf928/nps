@@ -13,73 +13,67 @@ import (
 )
 
 type conn struct {
-	net.Conn
-	connStatusOkCh   chan struct{}
-	connStatusFailCh chan struct{}
-	connId           int32
-	isClose          bool
-	closingFlag      bool // closing conn flag
-	receiveWindow    *receiveWindow
-	sendWindow       *sendWindow
-	once             sync.Once
+	ready           chan bool
+	connId          int32
+	isClose         uint32
+	receiveWindow   *receiveWindow
+	sendWindow      *sendWindow
+	readMu, writeMu sync.Mutex
+	next            *conn
 }
 
-func NewConn(connId int32, mux *Mux) *conn {
-	c := &conn{
-		connStatusOkCh:   make(chan struct{}),
-		connStatusFailCh: make(chan struct{}),
-		connId:           connId,
-		receiveWindow:    new(receiveWindow),
-		sendWindow:       new(sendWindow),
-		once:             sync.Once{},
-	}
+func NewConn(id int32, mux *Mux) *conn {
+	c := &conn{ready: make(chan bool, 1), connId: id, receiveWindow: new(receiveWindow), sendWindow: new(sendWindow)}
 	c.receiveWindow.New(mux)
 	c.sendWindow.New(mux)
 	return c
 }
 
-func (s *conn) Read(buf []byte) (n int, err error) {
-	if s.isClose || buf == nil {
-		return 0, errors.New("the conn has closed")
+func (c *conn) closed() bool { return atomic.LoadUint32(&c.isClose) != 0 }
+
+func (c *conn) Read(buf []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.closed() {
+		return 0, io.ErrClosedPipe
 	}
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	// waiting for takeout from receive window finish or timeout
-	n, err = s.receiveWindow.Read(buf, s.connId)
-	return
+	return c.receiveWindow.Read(buf, c.connId)
 }
 
-func (s *conn) Write(buf []byte) (n int, err error) {
-	if s.isClose {
-		return 0, errors.New("the conn has closed")
-	}
-	if s.closingFlag {
-		return 0, errors.New("io: write on closed conn")
+func (c *conn) Write(buf []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed() || c.sendWindow.closed() {
+		return 0, io.ErrClosedPipe
 	}
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	n, err = s.sendWindow.WriteFull(buf, s.connId)
-	return
+	return c.sendWindow.WriteFull(buf, c.connId)
 }
 
-func (s *conn) Close() (err error) {
-	s.once.Do(s.closeProcess)
-	return
-}
-
-func (s *conn) closeProcess() {
-	s.isClose = true
-	s.receiveWindow.mux.connMap.Delete(s.connId)
-	if !s.receiveWindow.mux.IsClose {
-		// if server or user close the conn while reading, will Get a io.EOF
-		// and this Close method will be invoke, send this signal to close other side
-		s.receiveWindow.mux.sendInfo(muxConnClose, s.connId, nil)
+func (c *conn) Close() error {
+	if !atomic.CompareAndSwapUint32(&c.isClose, 0, 1) {
+		return nil
 	}
-	s.sendWindow.CloseWindow()
-	s.receiveWindow.CloseWindow()
-	return
+	m := c.receiveWindow.mux
+	m.connMap.Delete(c.connId)
+	c.sendWindow.CloseWindow()
+	c.receiveWindow.CloseWindow()
+	// Wake pending operations before waiting for their per-direction locks.
+	c.readMu.Lock()
+	if e := c.receiveWindow.element; e != nil {
+		e.release()
+		c.receiveWindow.element = nil
+	}
+	c.readMu.Unlock()
+	c.writeMu.Lock()
+	m.sendInfo(muxConnClose, c.connId, nil)
+	c.writeMu.Unlock()
+	return nil
 }
 
 func (s *conn) LocalAddr() net.Addr {
@@ -114,11 +108,12 @@ type window struct {
 	// wait   maxSize  useless  done
 	// wait zero means false, one means true
 	off       uint32
-	closeOp   bool
+	closeOp   uint32
 	closeOpCh chan struct{}
 	mux       *Mux
 }
 
+const dequeueBits = 32
 const windowBits = 31
 const waitBits = dequeueBits + windowBits
 const mask1 = 1
@@ -146,14 +141,14 @@ func (Self *window) pack(maxSize, done uint32, wait bool) uint64 {
 }
 
 func (Self *window) New() {
-	Self.closeOpCh = make(chan struct{}, 2)
+	Self.closeOpCh = make(chan struct{})
 }
 
-func (Self *window) CloseWindow() {
-	if !Self.closeOp {
-		Self.closeOp = true
-		Self.closeOpCh <- struct{}{}
-		Self.closeOpCh <- struct{}{}
+func (w *window) closed() bool { return atomic.LoadUint32(&w.closeOp) != 0 }
+
+func (w *window) CloseWindow() {
+	if atomic.CompareAndSwapUint32(&w.closeOp, 0, 1) {
+		close(w.closeOpCh)
 	}
 }
 
@@ -163,7 +158,6 @@ type receiveWindow struct {
 	element  *listElement
 	count    int8
 	bw       *writeBandwidth
-	once     sync.Once
 	// receive window send the current max size and read size to send window
 	// means done size actually store the size receive window has read
 }
@@ -171,7 +165,6 @@ type receiveWindow struct {
 func (Self *receiveWindow) New(mux *Mux) {
 	// initial a window for receive
 	Self.bufQueue = newReceiveWindowQueue()
-	Self.element = listEle.Get()
 	Self.maxSizeDone = Self.pack(maximumSegmentSize*30, 0, false)
 	Self.mux = mux
 	Self.window.New()
@@ -257,14 +250,13 @@ func (Self *receiveWindow) calcSize() {
 	return
 }
 
-func (Self *receiveWindow) Write(buf []byte, l uint16, part bool, id int32) (err error) {
-	if Self.closeOp {
-		return errors.New("conn.receiveWindow: write on closed window")
-	}
-	element, err := newListElement(buf, l, part)
-	if err != nil {
+func (Self *receiveWindow) Write(buf []byte, l uint16, part bool, id int32) {
+	if Self.closed() {
+		windowBuff.Put(buf)
 		return
 	}
+	element := listEle.Get()
+	element.Buf, element.L, element.Part = buf, l, part
 	Self.calcSize() // calculate the max window size
 	var wait bool
 	var maxSize, read uint32
@@ -294,11 +286,10 @@ start:
 		Self.mux.sendInfo(muxMsgSendOk, id, Self.pack(maxSize, read, false))
 		// send the current status to send window
 	}
-	return nil
 }
 
 func (Self *receiveWindow) Read(p []byte, id int32) (n int, err error) {
-	if Self.closeOp {
+	if Self.closed() {
 		return 0, io.EOF // receive close signal, returns eof
 	}
 	Self.bw.StartRead()
@@ -307,42 +298,32 @@ func (Self *receiveWindow) Read(p []byte, id int32) (n int, err error) {
 	return
 }
 
-func (Self *receiveWindow) readFromQueue(p []byte, id int32) (n int, err error) {
-	pOff := 0
-	l := 0
-copyData:
-	if Self.off == uint32(Self.element.L) {
-		// on the first Read method invoked, Self.off and Self.element.l
-		// both zero value
-		listEle.Put(Self.element)
-		if Self.closeOp {
-			return 0, io.EOF
+func (w *receiveWindow) readFromQueue(p []byte, id int32) (n int, err error) {
+	for len(p) > 0 {
+		if w.element == nil {
+			w.element, err = w.bufQueue.Pop()
+			if err != nil {
+				return n, err
+			}
+			w.off = 0
 		}
-		Self.element, err = Self.bufQueue.Pop()
-		// if the queue is empty, Pop method will wait until one element push
-		// into the queue successful, or timeout.
-		// timer start on timeout parameter is set up
-		Self.off = 0
-		if err != nil {
-			Self.CloseWindow() // also close the window, to avoid read twice
-			return             // queue receive stop or time out, break the loop and return
+		e := w.element
+		copied := copy(p, e.Buf[w.off:])
+		n += copied
+		p = p[copied:]
+		w.off += uint32(copied)
+		if w.off < uint32(e.L) {
+			break
+		}
+		w.sendStatus(id, e.L)
+		part := e.Part
+		e.release()
+		w.element = nil
+		if !part {
+			break
 		}
 	}
-	l = copy(p[pOff:], Self.element.Buf[Self.off:Self.element.L])
-	pOff += l
-	Self.off += uint32(l)
-	n += l
-	l = 0
-	if Self.off == uint32(Self.element.L) {
-		windowBuff.Put(Self.element.Buf)
-		Self.sendStatus(id, Self.element.L)
-		// check the window full status
-	}
-	if pOff < len(p) && Self.element.Part {
-		// element is a part of the segments, trying to fill up buf p
-		goto copyData
-	}
-	return // buf p is full or all of segments in buf, return
+	return n, nil
 }
 
 func (Self *receiveWindow) sendStatus(id int32, l uint16) {
@@ -389,40 +370,18 @@ func (Self *receiveWindow) SetTimeOut(t time.Time) {
 	Self.bufQueue.SetTimeOut(t)
 }
 
-func (Self *receiveWindow) Stop() {
-	// queue has no more data to push, so unblock pop method
-	Self.once.Do(Self.bufQueue.Stop)
-}
+func (w *receiveWindow) Stop() { w.bufQueue.Stop(false) }
 
-func (Self *receiveWindow) CloseWindow() {
-	Self.window.CloseWindow()
-	Self.Stop()
-	Self.release()
-}
-
-func (Self *receiveWindow) release() {
-	//if Self.element != nil {
-	//	if Self.element.Buf != nil {
-	//		common.WindowBuff.Put(Self.element.Buf)
-	//	}
-	//	common.ListElementPool.Put(Self.element)
-	//}
-	for {
-		ele := Self.bufQueue.TryPop()
-		if ele == nil {
-			return
-		}
-		if ele.Buf != nil {
-			windowBuff.Put(ele.Buf)
-		}
-		listEle.Put(ele)
-	} // release resource
+func (w *receiveWindow) CloseWindow() {
+	w.window.CloseWindow()
+	w.bufQueue.Stop(true)
 }
 
 type sendWindow struct {
 	window
 	buf       []byte
 	setSizeCh chan struct{}
+	timeoutMu sync.Mutex
 	timeout   time.Time
 	// send window receive the receive window max size and read size
 	// done size store the size send window has send, send and read will be totally equal
@@ -430,7 +389,7 @@ type sendWindow struct {
 }
 
 func (Self *sendWindow) New(mux *Mux) {
-	Self.setSizeCh = make(chan struct{})
+	Self.setSizeCh = make(chan struct{}, 1)
 	Self.maxSizeDone = Self.pack(maximumSegmentSize*30, 0, false)
 	Self.mux = mux
 	Self.window.New()
@@ -450,16 +409,9 @@ func (Self *sendWindow) remainingSize(maxSize, send uint32) uint32 {
 	return 0
 }
 
-func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) (closed bool) {
-	// set the window size from receive window
-	defer func() {
-		if recover() != nil {
-			closed = true
-		}
-	}()
-	if Self.closeOp {
-		close(Self.setSizeCh)
-		return true
+func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) {
+	if Self.closed() {
+		return
 	}
 	var maxsize, send uint32
 	var wait, newWait bool
@@ -476,10 +428,7 @@ func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) (closed bool) {
 		}
 		send -= read
 		remain := Self.remainingSize(currentMaxSize, send)
-		if remain == 0 && wait {
-			// just keep the wait status
-			newWait = true
-		}
+		newWait = remain == 0 && wait
 		// remain > 0, change wait to false. or remain == 0, wait is false, just keep it
 		if atomic.CompareAndSwapUint64(&Self.maxSizeDone, ptrs, Self.pack(currentMaxSize, send, newWait)) {
 			//log.Printf("currentMaxSize:%d read:%d send:%d", currentMaxSize, read, send)
@@ -489,19 +438,7 @@ func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) (closed bool) {
 	}
 	if wait && !newWait {
 		// send window into the wait status, need notice the channel
-		Self.allow()
-	}
-	// send window not into the wait status, so just do slide
-	return false
-}
-
-func (Self *sendWindow) allow() {
-	select {
-	case Self.setSizeCh <- struct{}{}:
-		return
-	case <-Self.closeOpCh:
-		close(Self.setSizeCh)
-		return
+		notify(Self.setSizeCh)
 	}
 }
 
@@ -526,7 +463,7 @@ func (Self *sendWindow) sent(sentSize uint32) {
 func (Self *sendWindow) WriteTo() (p []byte, sendSize uint32, part bool, err error) {
 	// returns buf segments, return only one segments, need a loop outside
 	// until err = io.EOF
-	if Self.closeOp {
+	if Self.closed() {
 		return nil, 0, false, errors.New("conn.writeWindow: window closed")
 	}
 	if Self.off == uint32(len(Self.buf)) {
@@ -570,37 +507,16 @@ start:
 	return
 }
 
-func (Self *sendWindow) waitReceiveWindow() (err error) {
-	t := Self.timeout.Sub(time.Now())
-	if t < 0 { // not set the timeout, wait for it as long as connection close
-		select {
-		case _, ok := <-Self.setSizeCh:
-			if !ok {
-				return errors.New("conn.writeWindow: window closed")
-			}
-			return nil
-		case <-Self.closeOpCh:
-			return errors.New("conn.writeWindow: window closed")
-		}
-	}
-	timer := time.NewTimer(t)
-	defer timer.Stop()
-	// waiting for receive usable window size, or timeout
-	select {
-	case _, ok := <-Self.setSizeCh:
-		if !ok {
-			return errors.New("conn.writeWindow: window closed")
-		}
-		return nil
-	case <-timer.C:
-		return errors.New("conn.writeWindow: write to time out")
-	case <-Self.closeOpCh:
-		return errors.New("conn.writeWindow: window closed")
-	}
+func (w *sendWindow) waitReceiveWindow() error {
+	w.timeoutMu.Lock()
+	deadline := w.timeout
+	w.timeoutMu.Unlock()
+	return waitFor(w.setSizeCh, w.closeOpCh, deadline)
 }
 
 func (Self *sendWindow) WriteFull(buf []byte, id int32) (n int, err error) {
-	Self.SetSendBuf(buf) // set the buf to send window
+	Self.SetSendBuf(buf)
+	defer func() { Self.buf = nil }()
 	var bufSeg []byte
 	var part bool
 	var l uint32
@@ -629,7 +545,10 @@ func (Self *sendWindow) WriteFull(buf []byte, id int32) (n int, err error) {
 
 func (Self *sendWindow) SetTimeOut(t time.Time) {
 	// waiting for receive a receive window size
+	Self.timeoutMu.Lock()
 	Self.timeout = t
+	Self.timeoutMu.Unlock()
+	notify(Self.setSizeCh)
 }
 
 type writeBandwidth struct {
