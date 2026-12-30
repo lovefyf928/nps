@@ -258,8 +258,10 @@ func FormatAddress(s string) string {
 
 //get address from the complete address
 func GetIpByAddr(addr string) string {
-	arr := strings.Split(addr, ":")
-	return arr[0]
+	if i := strings.IndexByte(addr, ':'); i >= 0 {
+		return addr[:i]
+	}
+	return addr
 }
 
 //get port from the complete address

@@ -3,7 +3,6 @@ package file
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -142,8 +141,16 @@ func (s *DbUtils) GetTask(id int) (t *Tunnel, err error) {
 }
 
 func (s *DbUtils) DelHost(id int) error {
-	s.JsonDb.Hosts.Delete(id)
-	s.JsonDb.StoreHostToJsonFile()
+	db := s.JsonDb
+	db.hostMu.Lock()
+	v, ok := db.Hosts.LoadAndDelete(id)
+	if ok {
+		db.routes.Store((*hostIndex)(nil))
+	}
+	db.hostMu.Unlock()
+	if ok && !v.(*Host).NoStore {
+		db.StoreHostToJsonFile()
+	}
 	return nil
 }
 
@@ -161,15 +168,42 @@ func (s *DbUtils) IsHostExist(h *Host) bool {
 }
 
 func (s *DbUtils) NewHost(t *Host) error {
+	return s.saveHost(t, false)
+}
+
+// UpdateHost publishes a replacement. Existing requests can finish using the
+// previous configuration without mixing credentials, targets or locations.
+func (s *DbUtils) UpdateHost(t *Host) error {
+	return s.saveHost(t, true)
+}
+
+func (s *DbUtils) saveHost(t *Host, update bool) error {
+	db := s.JsonDb
 	if t.Location == "" {
 		t.Location = "/"
 	}
+	db.hostMu.Lock()
+	old, exists := db.Hosts.Load(t.Id)
+	if exists != update {
+		db.hostMu.Unlock()
+		return errors.New("host id has changed")
+	}
 	if s.IsHostExist(t) {
+		db.hostMu.Unlock()
 		return errors.New("host has exist")
 	}
-	t.Flow = new(Flow)
-	s.JsonDb.Hosts.Store(t.Id, t)
-	s.JsonDb.StoreHostToJsonFile()
+	if update {
+		prev := old.(*Host)
+		t.Flow, t.NoStore, t.IsClose = prev.Flow, prev.NoStore, prev.IsClose
+	} else {
+		t.Flow = new(Flow)
+	}
+	db.Hosts.Store(t.Id, t)
+	db.routes.Store((*hostIndex)(nil))
+	db.hostMu.Unlock()
+	if !t.NoStore {
+		db.StoreHostToJsonFile()
+	}
 	return nil
 }
 
@@ -307,51 +341,6 @@ func (s *DbUtils) GetClientIdByVkey(vkey string) (id int, err error) {
 func (s *DbUtils) GetHostById(id int) (h *Host, err error) {
 	if v, ok := s.JsonDb.Hosts.Load(id); ok {
 		h = v.(*Host)
-		return
-	}
-	err = errors.New("The host could not be parsed")
-	return
-}
-
-//get key by host from x
-func (s *DbUtils) GetInfoByHost(host string, r *http.Request) (h *Host, err error) {
-	var hosts []*Host
-	//Handling Ported Access
-	host = common.GetIpByAddr(host)
-	s.JsonDb.Hosts.Range(func(key, value interface{}) bool {
-		v := value.(*Host)
-		if v.IsClose {
-			return true
-		}
-		//Remove http(s) http(s)://a.proxy.com
-		//*.proxy.com *.a.proxy.com  Do some pan-parsing
-		if v.Scheme != "all" && v.Scheme != r.URL.Scheme {
-			return true
-		}
-		tmpHost := v.Host
-		if strings.Contains(tmpHost, "*") {
-			tmpHost = strings.Replace(tmpHost, "*", "", -1)
-			if strings.Contains(host, tmpHost) {
-				hosts = append(hosts, v)
-			}
-		} else if v.Host == host {
-			hosts = append(hosts, v)
-		}
-		return true
-	})
-
-	for _, v := range hosts {
-		//If not set, default matches all
-		if v.Location == "" {
-			v.Location = "/"
-		}
-		if strings.Index(r.RequestURI, v.Location) == 0 {
-			if h == nil || (len(v.Location) > len(h.Location)) {
-				h = v
-			}
-		}
-	}
-	if h != nil {
 		return
 	}
 	err = errors.New("The host could not be parsed")

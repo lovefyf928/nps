@@ -25,7 +25,8 @@ func NewJsonDb(runPath string) *JsonDb {
 type JsonDb struct {
 	Tasks            sync.Map
 	Hosts            sync.Map
-	HostsTmp         sync.Map
+	hostMu           sync.Mutex
+	routes           atomic.Value // *hostIndex, published after a complete rebuild
 	Clients          sync.Map
 	RunPath          string
 	ClientIncreaseId int32  //client increased id
@@ -73,6 +74,9 @@ func (s *JsonDb) LoadClientFromJsonFile() {
 }
 
 func (s *JsonDb) LoadHostFromJsonFile() {
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	defer s.routes.Store((*hostIndex)(nil))
 	loadSyncMapFromFile(s.HostFilePath, func(v string) {
 		var err error
 		post := new(Host)
@@ -81,6 +85,9 @@ func (s *JsonDb) LoadHostFromJsonFile() {
 		}
 		if post.Client, err = s.GetClient(post.Client.Id); err != nil {
 			return
+		}
+		if post.Location == "" {
+			post.Location = "/"
 		}
 		s.Hosts.Store(post.Id, post)
 		if post.Id > int(s.HostIncreaseId) {

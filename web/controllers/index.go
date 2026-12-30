@@ -241,6 +241,21 @@ func (s *IndexController) DelHost() {
 	s.AjaxOk("delete success")
 }
 
+func (s *IndexController) hostFromForm(id int) *file.Host {
+	return &file.Host{
+		Id:           id,
+		Host:         s.getEscapeString("host"),
+		Target:       &file.Target{TargetStr: s.getEscapeString("target"), LocalProxy: s.GetBoolNoErr("local_proxy")},
+		HeaderChange: s.getEscapeString("header"),
+		HostChange:   s.getEscapeString("hostchange"),
+		Remark:       s.getEscapeString("remark"),
+		Location:     s.getEscapeString("location"),
+		Scheme:       s.getEscapeString("scheme"),
+		KeyFilePath:  s.getEscapeString("key_file_path"),
+		CertFilePath: s.getEscapeString("cert_file_path"),
+	}
+}
+
 func (s *IndexController) AddHost() {
 	if s.Ctx.Request.Method == "GET" {
 		s.Data["client_id"] = s.getEscapeString("client_id")
@@ -248,19 +263,7 @@ func (s *IndexController) AddHost() {
 		s.SetInfo("add host")
 		s.display("index/hadd")
 	} else {
-		h := &file.Host{
-			Id:           int(file.GetDb().JsonDb.GetHostId()),
-			Host:         s.getEscapeString("host"),
-			Target:       &file.Target{TargetStr: s.getEscapeString("target"), LocalProxy: s.GetBoolNoErr("local_proxy")},
-			HeaderChange: s.getEscapeString("header"),
-			HostChange:   s.getEscapeString("hostchange"),
-			Remark:       s.getEscapeString("remark"),
-			Location:     s.getEscapeString("location"),
-			Flow:         &file.Flow{},
-			Scheme:       s.getEscapeString("scheme"),
-			KeyFilePath:  s.getEscapeString("key_file_path"),
-			CertFilePath: s.getEscapeString("cert_file_path"),
-		}
+		h := s.hostFromForm(int(file.GetDb().JsonDb.GetHostId()))
 		var err error
 		if h.Client, err = file.GetDb().GetClient(s.GetIntNoErr("client_id")); err != nil {
 			s.AjaxErr("add error the client can not be found")
@@ -284,35 +287,15 @@ func (s *IndexController) EditHost() {
 		s.SetInfo("edit")
 		s.display("index/hedit")
 	} else {
-		if h, err := file.GetDb().GetHostById(id); err != nil {
-			s.error()
-		} else {
-			if h.Host != s.getEscapeString("host") {
-				tmpHost := new(file.Host)
-				tmpHost.Host = s.getEscapeString("host")
-				tmpHost.Location = s.getEscapeString("location")
-				tmpHost.Scheme = s.getEscapeString("scheme")
-				if file.GetDb().IsHostExist(tmpHost) {
-					s.AjaxErr("host has exist")
-					return
-				}
-			}
-			if client, err := file.GetDb().GetClient(s.GetIntNoErr("client_id")); err != nil {
-				s.AjaxErr("modified error,the client is not exist")
-			} else {
-				h.Client = client
-			}
-			h.Host = s.getEscapeString("host")
-			h.Target = &file.Target{TargetStr: s.getEscapeString("target")}
-			h.HeaderChange = s.getEscapeString("header")
-			h.HostChange = s.getEscapeString("hostchange")
-			h.Remark = s.getEscapeString("remark")
-			h.Location = s.getEscapeString("location")
-			h.Scheme = s.getEscapeString("scheme")
-			h.KeyFilePath = s.getEscapeString("key_file_path")
-			h.CertFilePath = s.getEscapeString("cert_file_path")
-			h.Target.LocalProxy = s.GetBoolNoErr("local_proxy")
-			file.GetDb().JsonDb.StoreHostToJsonFile()
+		h := s.hostFromForm(id)
+		var err error
+		if h.Client, err = file.GetDb().GetClient(s.GetIntNoErr("client_id")); err != nil {
+			s.AjaxErr("modified error,the client is not exist")
+			return
+		}
+		if err = file.GetDb().UpdateHost(h); err != nil {
+			s.AjaxErr(err.Error())
+			return
 		}
 		s.AjaxOk("modified success")
 	}
