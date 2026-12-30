@@ -1,11 +1,13 @@
 language: go
 
 go:
-  - 1.14.x
+  - "1.27.5"
 services:
   - docker
 script:
-  - GOPROXY=direct go test -v ./cmd/nps/
+  - go mod download && go mod verify
+  - CGO_ENABLED=0 go test -mod=readonly -tags ci ./...
+  - (cd third_party/nps-mux && go test ./...)
 os:
   - linux
 before_deploy:
