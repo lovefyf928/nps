@@ -32,7 +32,6 @@ import (
 
 var procs []*exec.Cmd
 var restartServer = flag.Bool("restart", false, "restart the isolated local test server")
-var originTCP int
 var originHTTP string
 var key string
 var httpPayload = bytes.Repeat([]byte{42}, 512)
@@ -41,7 +40,8 @@ var hostCount = flag.Int("hosts", 1024, "fixture virtual hosts")
 var crypt = flag.Bool("crypt", false, "TLS between peers")
 var compress = flag.Bool("compress", false, "compression")
 var rateLimit = flag.Int("rate", 0, "KiB/s")
-var parallel = flag.Int("parallel", 64, "concurrent clients")
+var parallel = flag.Int("parallel", 64, "concurrent clients per mode")
+var mixed = flag.Bool("mixed", false, "start all selected modes together against one client and server")
 var npsFile = flag.String("nps", "", "local server executable")
 var npcFile = flag.String("npc", "", "local client executable")
 var transport = flag.String("type", "tcp", "tcp or kcp")
@@ -259,7 +259,7 @@ func roundtrip(c net.Conn, data, out []byte, d time.Duration) error {
 	return nil
 }
 
-func proxyEcho(mode string, data, out []byte) error {
+func proxyEcho(mode string, originTCP int, data, out []byte) error {
 	p := socksPort
 	if mode == "connect" {
 		p = proxyPort
@@ -308,7 +308,7 @@ func proxyEcho(mode string, data, out []byte) error {
 	return roundtrip(c, data, out, 6*time.Second)
 }
 
-func load(mode string, clients, perWorker, size int) {
+func waitForListener(mode string) {
 	if mode == "udp" {
 		// The TCP warm-up doesn't establish UDP listener readiness.
 		warm := time.Now()
@@ -345,11 +345,26 @@ func load(mode string, clients, perWorker, size int) {
 		}
 		fmt.Printf("%s-listener-wait=%v\n", mode, time.Since(warm))
 	}
-	initAt := time.Now()
+}
+
+type workload struct {
+	mode                       string
+	perWorker, size, originTCP int
+	elapsed                    time.Duration
+	err                        error
+}
+
+type batch struct {
+	ready sync.WaitGroup
+	start chan struct{}
+	begin time.Time
+}
+
+func (w *workload) load(b *batch) {
+	mode, clients, perWorker, size := w.mode, *parallel, w.perWorker, w.size
 	var wg sync.WaitGroup
 	lat := make([]time.Duration, clients*perWorker)
 	var fail int64
-	start := make(chan struct{})
 	tr := &http.Transport{MaxIdleConns: clients, MaxIdleConnsPerHost: clients, DisableCompression: true}
 	if mode == "forward" {
 		u, err := url.Parse("http://" + addr(proxyPort))
@@ -367,7 +382,7 @@ func load(mode string, clients, perWorker, size int) {
 			out := make([]byte, size)
 			var c net.Conn
 			var err error
-			<-start
+			<-b.start
 			if mode == "udp" || mode == "tcp" || mode == "large" {
 				nw := "tcp"
 				po := tcpPort
@@ -387,7 +402,7 @@ func load(mode string, clients, perWorker, size int) {
 				data[0] = byte(j)
 				switch mode {
 				case "connect", "socks":
-					err = proxyEcho(mode, data, out)
+					err = proxyEcho(mode, w.originTCP, data, out)
 				case "http", "forward":
 					u := "http://" + addr(httpPort) + "/page"
 					if mode == "forward" {
@@ -415,7 +430,7 @@ func load(mode string, clients, perWorker, size int) {
 				lat[id*perWorker+j] = time.Since(beg)
 				if err != nil {
 					atomic.AddInt64(&fail, 1)
-					first.Do(func() { fmt.Println(mode, "error:", err, "at", id, j, time.Since(initAt)) })
+					first.Do(func() { fmt.Println(mode, "error:", err, "at", id, j, time.Since(b.begin)) })
 					if c != nil {
 						atomic.AddInt64(&fail, int64(perWorker-j-1))
 						return
@@ -424,12 +439,14 @@ func load(mode string, clients, perWorker, size int) {
 			}
 		}(i)
 	}
-	begin := time.Now()
-	close(start)
+	b.ready.Done()
+	<-b.start
 	wg.Wait()
-	elapsed := time.Since(begin)
+	elapsed := time.Since(b.begin)
+	w.elapsed = elapsed
 	if failures := atomic.LoadInt64(&fail); failures != 0 {
-		panic(fmt.Sprintf("%s: %d failed checks", mode, failures))
+		w.err = fmt.Errorf("%s: %d failed checks", mode, failures)
+		return
 	}
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 	directions := 2
@@ -437,6 +454,40 @@ func load(mode string, clients, perWorker, size int) {
 		directions = 1
 	}
 	fmt.Printf("%-6s clients=%d n=%d bytes=%d errs=%d time=%.3fs rate=%.0f/s payload=%.1fMiB/s p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms\n", mode, clients, len(lat), size, atomic.LoadInt64(&fail), elapsed.Seconds(), float64(len(lat))/elapsed.Seconds(), float64(size*len(lat)*directions)/elapsed.Seconds()/1048576, float64(lat[len(lat)/2])/1e6, float64(lat[len(lat)*95/100])/1e6, float64(lat[len(lat)*99/100])/1e6, float64(lat[len(lat)-1])/1e6)
+}
+
+func runBatch(work []workload) {
+	// Finish listener checks before starting any timed work. All modes
+	// share a start time, then record completion independently of sorting.
+	for i := range work {
+		waitForListener(work[i].mode)
+	}
+	b := &batch{start: make(chan struct{})}
+	b.ready.Add(len(work))
+	var done sync.WaitGroup
+	done.Add(len(work))
+	for i := range work {
+		go func(w *workload) {
+			defer done.Done()
+			w.load(b)
+		}(&work[i])
+	}
+	b.ready.Wait()
+	b.begin = time.Now()
+	close(b.start)
+	done.Wait()
+	var elapsed time.Duration
+	total := 0
+	for _, w := range work {
+		must(w.err)
+		if w.elapsed > elapsed {
+			elapsed = w.elapsed
+		}
+		total += *parallel * w.perWorker
+	}
+	if len(work) > 1 {
+		fmt.Printf("mixed total-clients=%d n=%d time=%.3fs rate=%.0f/s\n", *parallel*len(work), total, elapsed.Seconds(), float64(total)/elapsed.Seconds())
+	}
 }
 
 func main() {
@@ -498,27 +549,37 @@ func main() {
 		}
 		fmt.Printf("restart to next echo %v\n", time.Since(now))
 	}
+	var work []workload
 	for _, v := range strings.Split(*test, ",") {
+		w := workload{mode: v}
 		switch v {
 		case "short":
-			load(v, *parallel, 16*(*scale), 64)
+			w.perWorker, w.size = 16, 64
 		case "socks", "connect":
-			// Each short-lived mode needs a separate origin tuple. Otherwise
-			// TIME_WAIT sockets left by one mode can exhaust the next one.
+			// Give each proxy its own origin, including when they run together.
 			origin := echoListener()
-			originTCP = origin.Addr().(*net.TCPAddr).Port
-			load(v, *parallel, 16*(*scale), 64)
-			origin.Close()
+			defer origin.Close()
+			w.originTCP = origin.Addr().(*net.TCPAddr).Port
+			w.perWorker, w.size = 16, 64
 		case "tcp":
-			load(v, *parallel, 128*(*scale), 128)
+			w.perWorker, w.size = 128, 128
 		case "udp":
-			load(v, *parallel, 100*(*scale), 128)
+			w.perWorker, w.size = 100, 128
 		case "http", "forward":
-			load(v, *parallel, 80*(*scale), 512)
+			w.perWorker, w.size = 80, 512
 		case "large":
-			load(v, *parallel, 64*(*scale), 16384)
+			w.perWorker, w.size = 64, 16384
 		default:
 			panic("unknown test")
 		}
+		w.perWorker *= *scale
+		if *mixed {
+			work = append(work, w)
+		} else {
+			runBatch([]workload{w})
+		}
+	}
+	if *mixed {
+		runBatch(work)
 	}
 }
