@@ -1,7 +1,6 @@
 package conn
 
 import (
-	"errors"
 	"io"
 
 	"github.com/golang/snappy"
@@ -14,40 +13,21 @@ type SnappyConn struct {
 }
 
 func NewSnappyConn(conn io.ReadWriteCloser) *SnappyConn {
-	c := new(SnappyConn)
-	c.w = snappy.NewBufferedWriter(conn)
-	c.r = snappy.NewReader(conn)
-	c.c = conn.(io.Closer)
-	return c
+	// Tunnel writes must be sent immediately. A buffered writer followed by a
+	// Flush on every write would allocate an extra 64 KiB per connection.
+	return &SnappyConn{w: snappy.NewWriter(conn), r: snappy.NewReader(conn), c: conn}
 }
 
-//snappy压缩写
-func (s *SnappyConn) Write(b []byte) (n int, err error) {
-	if n, err = s.w.Write(b); err != nil {
-		return
-	}
-	if err = s.w.Flush(); err != nil {
-		return
-	}
-	return
+func (s *SnappyConn) Write(b []byte) (int, error) {
+	return s.w.Write(b)
 }
 
-//snappy压缩读
-func (s *SnappyConn) Read(b []byte) (n int, err error) {
+func (s *SnappyConn) Read(b []byte) (int, error) {
 	return s.r.Read(b)
 }
 
 func (s *SnappyConn) Close() error {
-	err := s.w.Close()
-	err2 := s.c.Close()
-	if err != nil && err2 == nil {
-		return err
-	}
-	if err == nil && err2 != nil {
-		return err2
-	}
-	if err != nil && err2 != nil {
-		return errors.New(err.Error() + err2.Error())
-	}
-	return nil
+	// The writer holds no buffered data. Do not race a pending Write by
+	// flushing it again from the goroutine closing the connection.
+	return s.c.Close()
 }
