@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"ehang.io/nps/lib/crypt"
@@ -12,17 +13,28 @@ type AuthController struct {
 	beego.Controller
 }
 
+// A missing or blank key disables API authentication and key retrieval.
+func configuredAuthKey() string {
+	key := beego.AppConfig.String("auth_key")
+	if strings.TrimSpace(key) == "" {
+		return ""
+	}
+	return key
+}
+
 func (s *AuthController) GetAuthKey() {
 	m := make(map[string]interface{})
 	defer func() {
 		s.Data["json"] = m
 		s.ServeJSON()
 	}()
-	if cryptKey := beego.AppConfig.String("auth_crypt_key"); len(cryptKey) != 16 {
+	key := configuredAuthKey()
+	cryptKey := beego.AppConfig.String("auth_crypt_key")
+	if key == "" || len(cryptKey) != 16 || strings.TrimSpace(cryptKey) == "" {
 		m["status"] = 0
 		return
 	} else {
-		b, err := crypt.AesEncrypt([]byte(beego.AppConfig.String("auth_key")), []byte(cryptKey))
+		b, err := crypt.AesEncrypt([]byte(key), []byte(cryptKey))
 		if err != nil {
 			m["status"] = 0
 			return

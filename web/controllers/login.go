@@ -3,6 +3,7 @@ package controllers
 import (
 	"math/rand"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,12 +25,7 @@ type record struct {
 }
 
 func (self *LoginController) Index() {
-	// Try login implicitly, will succeed if it's configured as no-auth(empty username&password).
-	webBaseUrl := beego.AppConfig.String("web_base_url")
-	if self.doLogin("", "", false) {
-		self.Redirect(webBaseUrl+"/index/index", 302)
-	}
-	self.Data["web_base_url"] = webBaseUrl
+	self.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
 	self.Data["register_allow"], _ = beego.AppConfig.Bool("allow_user_register")
 	self.TplName = "login/index.html"
 }
@@ -37,7 +33,7 @@ func (self *LoginController) Index() {
 func (self *LoginController) Verify() {
 	username := self.GetString("username")
 	password := self.GetString("password")
-	if self.doLogin(username, password, true) {
+	if self.doLogin(username, password) {
 		self.Data["json"] = map[string]interface{}{"status": 1, "msg": "login success"}
 	} else {
 		self.Data["json"] = map[string]interface{}{"status": 0, "msg": "username or password incorrect"}
@@ -45,7 +41,11 @@ func (self *LoginController) Verify() {
 	self.ServeJSON()
 }
 
-func (self *LoginController) doLogin(username, password string, explicit bool) bool {
+func hasWebCredentials(username, password string) bool {
+	return strings.TrimSpace(username) != "" && strings.TrimSpace(password) != ""
+}
+
+func (self *LoginController) doLogin(username, password string) bool {
 	clearIprecord()
 	ip, _, _ := net.SplitHostPort(self.Ctx.Request.RemoteAddr)
 	if v, ok := ipRecord.Load(ip); ok {
@@ -58,7 +58,8 @@ func (self *LoginController) doLogin(username, password string, explicit bool) b
 		}
 	}
 	var auth bool
-	if password == beego.AppConfig.String("web_password") && username == beego.AppConfig.String("web_username") {
+	provided := hasWebCredentials(username, password)
+	if provided && password == beego.AppConfig.String("web_password") && username == beego.AppConfig.String("web_username") {
 		self.SetSession("isAdmin", true)
 		self.DelSession("clientId")
 		self.DelSession("username")
@@ -66,7 +67,7 @@ func (self *LoginController) doLogin(username, password string, explicit bool) b
 		server.Bridge.Register.Store(common.GetIpByAddr(self.Ctx.Input.IP()), time.Now().Add(time.Hour*time.Duration(2)))
 	}
 	b, err := beego.AppConfig.Bool("allow_user_login")
-	if err == nil && b && !auth {
+	if provided && err == nil && b && !auth {
 		file.GetDb().JsonDb.Clients.Range(func(key, value interface{}) bool {
 			v := value.(*file.Client)
 			if !v.Status || v.NoDisplay {
@@ -97,7 +98,7 @@ func (self *LoginController) doLogin(username, password string, explicit bool) b
 		return true
 
 	}
-	if v, load := ipRecord.LoadOrStore(ip, &record{hasLoginFailTimes: 1, lastLoginTime: time.Now()}); load && explicit {
+	if v, load := ipRecord.LoadOrStore(ip, &record{hasLoginFailTimes: 1, lastLoginTime: time.Now()}); load {
 		vv := v.(*record)
 		vv.lastLoginTime = time.Now()
 		vv.hasLoginFailTimes += 1
@@ -115,7 +116,8 @@ func (self *LoginController) Register() {
 			self.ServeJSON()
 			return
 		}
-		if self.GetString("username") == "" || self.GetString("password") == "" || self.GetString("username") == beego.AppConfig.String("web_username") {
+		username, password := self.GetString("username"), self.GetString("password")
+		if !hasWebCredentials(username, password) || username == beego.AppConfig.String("web_username") {
 			self.Data["json"] = map[string]interface{}{"status": 0, "msg": "please check your input"}
 			self.ServeJSON()
 			return
@@ -124,8 +126,8 @@ func (self *LoginController) Register() {
 			Id:          int(file.GetDb().JsonDb.GetClientId()),
 			Status:      true,
 			Cnf:         &file.Config{},
-			WebUserName: self.GetString("username"),
-			WebPassword: self.GetString("password"),
+			WebUserName: username,
+			WebPassword: password,
 			Flow:        &file.Flow{},
 		}
 		if err := file.GetDb().NewClient(t); err != nil {
