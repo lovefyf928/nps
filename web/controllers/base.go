@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"html"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +17,8 @@ type BaseController struct {
 	beego.Controller
 	controllerName string
 	actionName     string
+	admin          bool
+	clientID       int
 }
 
 //初始化参数
@@ -26,29 +27,31 @@ func (s *BaseController) Prepare() {
 	controllerName, actionName := s.GetControllerAndAction()
 	s.controllerName = strings.ToLower(controllerName[0 : len(controllerName)-10])
 	s.actionName = strings.ToLower(actionName)
-	// web api verify
-	// param 1 is md5(authKey+Current timestamp)
-	// param 2 is timestamp (It's limited to 20 seconds.)
-	md5Key := s.getEscapeString("auth_key")
+	// An API signature authorizes only this request. Leave any accompanying
+	// browser session untouched, including a logged-in client's role.
+	key := configuredAuthKey()
 	timestamp := s.GetIntNoErr("timestamp")
-	configKey := configuredAuthKey()
-	timeNowUnix := time.Now().Unix()
-	if configKey != "" && md5Key != "" && math.Abs(float64(timeNowUnix-int64(timestamp))) <= 20 &&
-		crypt.Md5(configKey+strconv.Itoa(timestamp)) == md5Key {
-		s.SetSession("isAdmin", true)
-	} else if s.GetSession("auth") != true {
-		s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
-		return
+	now := time.Now().Unix()
+	s.admin = key != "" && int64(timestamp) >= now-20 && int64(timestamp) <= now+20 &&
+		samePassword(s.getEscapeString("auth_key"), crypt.Md5(key+strconv.Itoa(timestamp)))
+	s.clientID = 0
+	if !s.admin {
+		admin, roleOK := s.GetSession("isAdmin").(bool)
+		id, _ := s.GetSession("clientId").(int)
+		if s.GetSession("auth") != true || !roleOK || (!admin && id <= 0) {
+			s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
+			return
+		}
+		s.admin = admin
+		if !admin {
+			s.clientID = id
+			s.Ctx.Input.SetData("client_id", id)
+			s.Ctx.Input.SetParam("client_id", strconv.Itoa(id))
+			s.Data["username"] = s.GetSession("username")
+			s.CheckUserAuth()
+		}
 	}
-	if s.GetSession("isAdmin") != nil && !s.GetSession("isAdmin").(bool) {
-		s.Ctx.Input.SetData("client_id", s.GetSession("clientId").(int))
-		s.Ctx.Input.SetParam("client_id", strconv.Itoa(s.GetSession("clientId").(int)))
-		s.Data["isAdmin"] = false
-		s.Data["username"] = s.GetSession("username")
-		s.CheckUserAuth()
-	} else {
-		s.Data["isAdmin"] = true
-	}
+	s.Data["isAdmin"] = s.admin
 	s.Data["https_just_proxy"], _ = beego.AppConfig.Bool("https_just_proxy")
 	s.Data["allow_user_login"], _ = beego.AppConfig.Bool("allow_user_login")
 	s.Data["allow_flow_limit"], _ = beego.AppConfig.Bool("allow_flow_limit")
@@ -176,7 +179,7 @@ func (s *BaseController) CheckUserAuth() {
 			return
 		}
 		if id := s.GetIntNoErr("id"); id != 0 {
-			if id != s.GetSession("clientId").(int) {
+			if id != s.clientID {
 				s.StopRun()
 				return
 			}
@@ -187,13 +190,13 @@ func (s *BaseController) CheckUserAuth() {
 			belong := false
 			if strings.Contains(s.actionName, "h") {
 				if v, ok := file.GetDb().JsonDb.Hosts.Load(id); ok {
-					if v.(*file.Host).Client.Id == s.GetSession("clientId").(int) {
+					if v.(*file.Host).Client.Id == s.clientID {
 						belong = true
 					}
 				}
 			} else {
 				if v, ok := file.GetDb().JsonDb.Tasks.Load(id); ok {
-					if v.(*file.Tunnel).Client.Id == s.GetSession("clientId").(int) {
+					if v.(*file.Tunnel).Client.Id == s.clientID {
 						belong = true
 					}
 				}
