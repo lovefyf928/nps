@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -37,11 +36,17 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 	var rd int
 	for {
 		rd, err = s.Read(buf[n:])
-		if err != nil {
+		if rd == 0 {
+			if err == nil {
+				err = io.ErrNoProgress
+			}
 			return
 		}
 		n += rd
 		if n < 4 {
+			if err != nil {
+				return
+			}
 			continue
 		}
 		start := n - rd - 3
@@ -49,10 +54,13 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 			start = 0
 		}
 		if bytes.Contains(buf[start:n], []byte("\r\n\r\n")) {
+			return n, nil
+		}
+		if err != nil {
 			return
 		}
 		// buf is full, can't contain the request
-		if n == cap(buf) {
+		if n == len(buf) {
 			err = io.ErrUnexpectedEOF
 			return
 		}
@@ -61,35 +69,22 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 
 //get host 、connection type、method...from connection
 func (s *Conn) GetHost() (method, address string, rb []byte, err error, r *http.Request) {
-	var b [32 * 1024]byte
+	buf := common.CopyBuff.Get()
+	defer common.CopyBuff.Put(buf)
 	var n int
-	if n, err = s.readRequest(b[:]); err != nil {
+	if n, err = s.readRequest(buf); err != nil {
 		return
 	}
-	rb = b[:n]
-	r, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(rb)))
+	// Only the bytes actually read belong to this tunnel. In particular,
+	// keep coalesced data and the request body alive after returning buf.
+	rb = append([]byte(nil), buf[:n]...)
+	r, err = http.ReadRequest(bufio.NewReaderSize(bytes.NewReader(rb), 512))
 	if err != nil {
 		return
 	}
-	method = r.Method
-	hostPortURL, err := url.Parse(r.Host)
-	if err != nil {
-		address = r.Host
-		err = nil
-		return
-	}
-	if hostPortURL.Opaque == "443" {
-		if strings.Index(r.Host, ":") == -1 {
-			address = r.Host + ":443"
-		} else {
-			address = r.Host
-		}
-	} else {
-		if strings.Index(r.Host, ":") == -1 {
-			address = r.Host + ":80"
-		} else {
-			address = r.Host
-		}
+	method, address = r.Method, r.Host
+	if !strings.Contains(address, ":") || strings.HasSuffix(address, "]") {
+		address += ":80"
 	}
 	return
 }
