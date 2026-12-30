@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
@@ -114,13 +115,15 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 		logs.Info(err)
 		return err
 	}
-	if r.Method == "CONNECT" {
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		rb = nil
-	}
 	cfg := s.task.Client.Config()
 	if err := s.auth(r, c, cfg.U, cfg.P); err != nil {
 		return err
 	}
-	return s.DealClient(c, s.task.Client, addr, rb, common.CONN_TCP, nil, s.task.Flow, s.task.Target.LocalProxy)
+	var ready func()
+	if r.Method == http.MethodConnect {
+		// A client may have sent stream bytes together with the headers.
+		rb = rb[bytes.Index(rb, []byte("\r\n\r\n"))+4:]
+		ready = func() { c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")) }
+	}
+	return s.DealClient(c, s.task.Client, addr, rb, common.CONN_TCP, ready, s.task.Flow, s.task.Target.LocalProxy)
 }

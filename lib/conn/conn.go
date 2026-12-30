@@ -44,7 +44,11 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 		if n < 4 {
 			continue
 		}
-		if string(buf[n-4:n]) == "\r\n\r\n" {
+		start := n - rd - 3
+		if start < 0 {
+			start = 0
+		}
+		if bytes.Contains(buf[start:n], []byte("\r\n\r\n")) {
 			return
 		}
 		// buf is full, can't contain the request
@@ -67,6 +71,7 @@ func (s *Conn) GetHost() (method, address string, rb []byte, err error, r *http.
 	if err != nil {
 		return
 	}
+	method = r.Method
 	hostPortURL, err := url.Parse(r.Host)
 	if err != nil {
 		address = r.Host
