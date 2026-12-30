@@ -8,6 +8,7 @@
   * [配置文件](server_config.md)
   * [增强功能](nps_extend.md)
   * [高并发转发验证](performance.md)
+  * [升级和验证说明](security-hardening.md)
 
 * 客户端
 

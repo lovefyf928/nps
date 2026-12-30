@@ -58,8 +58,11 @@ Before starting the service, set a unique `web_password` in the installed
 `conf/nps.conf`, or keep the supplied placeholder and set
 `NPS_WEB_PASSWORD` in the service environment. An empty value disables
 administrator password login. The sample configuration binds management to
-loopback. Use an SSH tunnel for remote administration. If you use client
-configuration mode, set a separate `public_vkey` or `NPS_PUBLIC_VKEY`.
+loopback. Use an SSH tunnel for remote administration. For file-based
+configuration, enable it on the individual client and use its verification
+key. Only shared registration needs `public_vkey` or `NPS_PUBLIC_VKEY`.
+Review your existing settings and replace sample credentials before upgrading.
+See the [upgrade and validation notes](docs/security-hardening.md) (Chinese).
 
 - start up
 

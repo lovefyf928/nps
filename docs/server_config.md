@@ -16,6 +16,7 @@ bridge_type|客户端与服务端连接方式kcp或tcp
 public_vkey | 新模板从服务进程环境变量 `NPS_PUBLIC_VKEY` 读取。留空时不创建共享客户端，仍可用各客户端自己的密钥连接
 ip_limit|是否限制ip访问，true或false或忽略
 flow_store_interval|服务端流量数据持久化间隔，单位分钟，忽略表示不持久化
+allow_ports | 允许开启的监听端口，例如 `9001-9009,10001`。留空不限制，格式错误时拒绝所有受限制的端口
 log_level|日志输出级别
 auth_crypt_key | 获取服务端 authKey 时的 AES 加密密钥，须为 16 字节且不能全为空白字符
 p2p_ip| 服务端Ip，使用p2p模式必填

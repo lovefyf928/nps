@@ -60,7 +60,7 @@ nps默认配置文件使用了80，443，8080，8024端口
 
 8024为网桥端口，用于客户端与服务器通信
 
-首次启动前，在安装目录的 `conf/nps.conf` 中设置独立的 `web_password`，也可以保留模板并在服务进程环境中设置 `NPS_WEB_PASSWORD`。密码为空时管理员无法登录。配置文件模式另需独立的 `public_vkey` 或 `NPS_PUBLIC_VKEY`。升级后请检查原有配置并轮换旧的示例凭据。
+首次启动前，在安装目录的 `conf/nps.conf` 中设置独立的 `web_password`，也可以保留模板并在服务进程环境中设置 `NPS_WEB_PASSWORD`。密码为空时管理员无法登录。客户端使用配置文件时，可为指定客户端允许配置文件连接并使用其独立密钥。仅共享注册模式需要设置 `public_vkey` 或 `NPS_PUBLIC_VKEY`。升级前请检查原有配置并轮换旧的示例凭据。详见[升级和验证说明](docs/security-hardening.md)。
 
 - 启动
 

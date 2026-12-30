@@ -8,7 +8,7 @@
 
 对于windows，管理员身份运行cmd，进入安装目录 ```nps.exe install```
 
-首次启动前，编辑安装目录的 `conf/nps.conf`，将 `web_password` 设为独立密码，或保留模板并为 **NPS 服务进程** 设置 `NPS_WEB_PASSWORD`。仅在当前终端中导出的变量不一定会传递给系统服务。密码未配置时管理员无法登录。启用配置文件连接模式时，另行设置 `NPS_PUBLIC_VKEY` 或 `public_vkey`。
+首次启动前，编辑安装目录的 `conf/nps.conf`，将 `web_password` 设为独立密码，或保留模板并为 **NPS 服务进程** 设置 `NPS_WEB_PASSWORD`。仅在当前终端中导出的变量不一定会传递给系统服务。密码未配置时管理员无法登录。客户端可以用自己的密钥连接，使用配置文件时请为该客户端开启配置文件连接权限。仅共享注册需要另外设置 `NPS_PUBLIC_VKEY` 或 `public_vkey`。详见[升级和验证说明](security-hardening.md)。
 
 - 启动
 
