@@ -247,3 +247,33 @@ func TestHTTPRouteEdit(t *testing.T) {
 	}
 	waitReleased(t, h.Client)
 }
+
+func TestHTTPFreshness(t *testing.T) {
+	now := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		policy, age          string
+		originAge, remaining time.Duration
+	}{
+		{"public, max-age=60", "20", 10, 40},
+		{"public, max-age=60", "10", 20, 40},
+		{"public, max-age=60", "1", 61, 0},
+		{"public, max-age=60", "60", 0, 0},
+		{"public, max-age=60", "invalid", 0, 0},
+		{"public, max-age=10, max-age=60", "", 0, 0},
+		{"public, max-age=99999999999999", "", 0, 0},
+		{"public, no-store, max-age=60", "", 0, 0},
+		{"max-age=60", "", 0, 0},
+	} {
+		h := http.Header{"Cache-Control": {tc.policy}, "Age": {tc.age}, "Date": {now.Add(-tc.originAge * time.Second).Format(http.TimeFormat)}}
+		created, expires := cacheTimes(h, now)
+		if tc.remaining == 0 {
+			if !expires.IsZero() {
+				t.Errorf("unexpected expiry for %v: %v", tc, expires)
+			}
+			continue
+		}
+		if expires.Sub(now) != tc.remaining*time.Second || expires.Sub(created) != time.Minute {
+			t.Errorf("times for %v: %v %v", tc, created, expires)
+		}
+	}
+}
