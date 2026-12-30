@@ -85,6 +85,21 @@ func (s *IndexController) GetTunnel() {
 	s.AjaxTable(list, cnt, cnt, nil)
 }
 
+func (s *IndexController) taskFromForm(id int) *file.Tunnel {
+	return &file.Tunnel{
+		Port:      s.GetIntNoErr("port"),
+		ServerIp:  s.getEscapeString("server_ip"),
+		Mode:      s.getEscapeString("type"),
+		Target:    &file.Target{TargetStr: s.getEscapeString("target"), LocalProxy: s.GetBoolNoErr("local_proxy")},
+		Id:        id,
+		Status:    true,
+		Remark:    s.getEscapeString("remark"),
+		Password:  s.getEscapeString("password"),
+		LocalPath: s.getEscapeString("local_path"),
+		StripPre:  s.getEscapeString("strip_pre"),
+	}
+}
+
 func (s *IndexController) Add() {
 	if s.Ctx.Request.Method == "GET" {
 		s.Data["type"] = s.getEscapeString("type")
@@ -92,19 +107,7 @@ func (s *IndexController) Add() {
 		s.SetInfo("add tunnel")
 		s.display()
 	} else {
-		t := &file.Tunnel{
-			Port:      s.GetIntNoErr("port"),
-			ServerIp:  s.getEscapeString("server_ip"),
-			Mode:      s.getEscapeString("type"),
-			Target:    &file.Target{TargetStr: s.getEscapeString("target"), LocalProxy: s.GetBoolNoErr("local_proxy")},
-			Id:        int(file.GetDb().JsonDb.GetTaskId()),
-			Status:    true,
-			Remark:    s.getEscapeString("remark"),
-			Password:  s.getEscapeString("password"),
-			LocalPath: s.getEscapeString("local_path"),
-			StripPre:  s.getEscapeString("strip_pre"),
-			Flow:      &file.Flow{},
-		}
+		t := s.taskFromForm(int(file.GetDb().JsonDb.GetTaskId()))
 		if !tool.TestServerPort(t.Port, t.Mode) {
 			s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
 		}
@@ -148,34 +151,15 @@ func (s *IndexController) Edit() {
 		s.SetInfo("edit tunnel")
 		s.display()
 	} else {
-		if t, err := file.GetDb().GetTask(id); err != nil {
-			s.error()
-		} else {
-			if client, err := file.GetDb().GetClient(s.GetIntNoErr("client_id")); err != nil {
-				s.AjaxErr("modified error,the client is not exist")
-				return
-			} else {
-				t.Client = client
-			}
-			if s.GetIntNoErr("port") != t.Port {
-				if !tool.TestServerPort(s.GetIntNoErr("port"), t.Mode) {
-					s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
-					return
-				}
-				t.Port = s.GetIntNoErr("port")
-			}
-			t.ServerIp = s.getEscapeString("server_ip")
-			t.Mode = s.getEscapeString("type")
-			t.Target = &file.Target{TargetStr: s.getEscapeString("target")}
-			t.Password = s.getEscapeString("password")
-			t.Id = id
-			t.LocalPath = s.getEscapeString("local_path")
-			t.StripPre = s.getEscapeString("strip_pre")
-			t.Remark = s.getEscapeString("remark")
-			t.Target.LocalProxy = s.GetBoolNoErr("local_proxy")
-			file.GetDb().UpdateTask(t)
-			server.StopServer(t.Id)
-			server.StartTask(t.Id)
+		next := s.taskFromForm(id)
+		var err error
+		if next.Client, err = file.GetDb().GetClient(s.GetIntNoErr("client_id")); err != nil {
+			s.AjaxErr("modified error,the client is not exist")
+			return
+		}
+		if err = server.EditTask(next); err != nil {
+			s.AjaxErr(err.Error())
+			return
 		}
 		s.AjaxOk("modified success")
 	}

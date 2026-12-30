@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -30,29 +31,35 @@ func NewUdpModeServer(bridge NetBridge, task *file.Tunnel) *UdpModeServer {
 	}
 }
 
-func (s *UdpModeServer) Start() error {
+func (s *UdpModeServer) Start() error { return runTask(s) }
+
+func (s *UdpModeServer) prepare() (func() error, error) {
 	ip := s.task.ServerIp
 	if ip == "" {
 		ip = "0.0.0.0"
 	}
-	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(ip), Port: s.task.Port})
-	if err != nil {
-		return err
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return nil, errors.New("invalid UDP listen IP")
 	}
-	return s.serve(l)
+	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: parsed, Port: s.task.Port})
+	if err != nil {
+		return nil, err
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.closed || s.listener != nil {
+		l.Close()
+		return nil, errors.New("UDP task already started or stopped")
+	}
+	s.listener = l
+	return func() error { return s.readPackets(l) }, nil
 }
 
-func (s *UdpModeServer) serve(l *net.UDPConn) error {
+func (s *UdpModeServer) readPackets(l *net.UDPConn) error {
 	// A burst from many peers shares this one socket. Request more room
 	// for packets waiting for the read loop, subject to the OS limit.
 	_ = l.SetReadBuffer(1 << 20)
-	s.Lock()
-	if s.closed {
-		s.Unlock()
-		return l.Close()
-	}
-	s.listener = l
-	s.Unlock()
 	defer s.Close()
 	for {
 		buf := common.BufPoolUdp.Get().([]byte)

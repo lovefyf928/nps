@@ -2,7 +2,6 @@ package server
 
 import (
 	"ehang.io/nps/lib/version"
-	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -33,12 +32,10 @@ func InitFromCsv() {
 	if vkey := beego.AppConfig.String("public_vkey"); vkey != "" {
 		c := file.NewClient(vkey, true, true)
 		file.GetDb().NewClient(c)
-		RunList.Store(c.Id, nil)
-		//RunList[c.Id] = nil
 	}
 	//Initialize services in server-side files
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
-		if value.(*file.Tunnel).Status {
+		if value.(*file.Tunnel).Enabled() {
 			AddTask(value.(*file.Tunnel))
 		}
 		return true
@@ -63,7 +60,7 @@ func DealBridgeTask() {
 		case s := <-Bridge.SecretChan:
 			logs.Trace("New secret connection, addr", s.Conn.Conn.RemoteAddr())
 			if t := file.GetDb().GetTaskByMd5Password(s.Password); t != nil {
-				if t.Status {
+				if t.Enabled() {
 					go proxy.NewBaseServer(Bridge, t).DealClient(s.Conn, t.Client, t.Target.TargetStr, nil, common.CONN_TCP, nil, t.Flow, t.Target.LocalProxy)
 				} else {
 					s.Conn.Close()
@@ -150,90 +147,6 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		service = proxy.NewHttp(Bridge, c, httpPort, httpsPort, useCache, cacheLen, addOrigin)
 	}
 	return service
-}
-
-// stop server
-func StopServer(id int) error {
-	//if v, ok := RunList[id]; ok {
-	if v, ok := RunList.Load(id); ok {
-		if svr, ok := v.(proxy.Service); ok {
-			if err := svr.Close(); err != nil {
-				return err
-			}
-			logs.Info("stop server id %d", id)
-		} else {
-			logs.Warn("stop server id %d error", id)
-		}
-		if t, err := file.GetDb().GetTask(id); err != nil {
-			return err
-		} else {
-			t.Lock()
-			t.Status = false
-			t.Unlock()
-			file.GetDb().UpdateTask(t)
-		}
-		//delete(RunList, id)
-		RunList.Delete(id)
-		return nil
-	}
-	return errors.New("task is not running")
-}
-
-// add task
-func AddTask(t *file.Tunnel) error {
-	if t.Mode == "secret" || t.Mode == "p2p" {
-		logs.Info("secret task %s start ", t.Remark)
-		//RunList[t.Id] = nil
-		RunList.Store(t.Id, nil)
-		return nil
-	}
-	if b := tool.TestServerPort(t.Port, t.Mode); !b && t.Mode != "httpHostServer" {
-		logs.Error("taskId %d start error port %d open failed", t.Id, t.Port)
-		return errors.New("the port open error")
-	}
-	if svr := NewMode(Bridge, t); svr != nil {
-		logs.Info("tunnel task %s start mode：%s port %d", t.Remark, t.Mode, t.Port)
-		//RunList[t.Id] = svr
-		RunList.Store(t.Id, svr)
-		go func() {
-			if err := svr.Start(); err != nil {
-				logs.Error("taskId %d start error %s", t.Id, err)
-				//delete(RunList, t.Id)
-				RunList.Delete(t.Id)
-				return
-			}
-		}()
-	} else {
-		return errors.New("the mode is not correct")
-	}
-	return nil
-}
-
-// start task
-func StartTask(id int) error {
-	if t, err := file.GetDb().GetTask(id); err != nil {
-		return err
-	} else {
-		if err := AddTask(t); err != nil {
-			return err
-		}
-		t.Lock()
-		t.Status = true
-		t.Unlock()
-		file.GetDb().UpdateTask(t)
-	}
-	return nil
-}
-
-// delete task
-func DelTask(id int) error {
-	//if _, ok := RunList[id]; ok {
-	if _, ok := RunList.Load(id); ok {
-		if err := StopServer(id); err != nil {
-			return err
-		}
-	}
-	return file.GetDb().DelTask(id)
 }
 
 // get task list by page num

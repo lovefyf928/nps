@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
-	"strconv"
 
 	"ehang.io/nps/bridge"
 	"ehang.io/nps/lib/common"
@@ -18,9 +17,8 @@ import (
 )
 
 type TunnelModeServer struct {
-	BaseServer
-	process  process
-	listener net.Listener
+	tcpTask
+	process process
 }
 
 //tcp|http|host
@@ -33,8 +31,10 @@ func NewTunnelModeServer(process process, bridge NetBridge, task *file.Tunnel) *
 }
 
 //开始
-func (s *TunnelModeServer) Start() error {
-	return conn.NewTcpListenerAndProcess(s.task.ServerIp+":"+strconv.Itoa(s.task.Port), func(c net.Conn) {
+func (s *TunnelModeServer) Start() error { return runTask(s) }
+
+func (s *TunnelModeServer) prepare() (func() error, error) {
+	return s.bind(func(c net.Conn) {
 		if err := s.CheckFlowAndConnNum(s.task.Client); err != nil {
 			logs.Warn("client id %d, task id %d,error %s, when tcp connection", s.task.Client.Id, s.task.Id, err.Error())
 			c.Close()
@@ -43,14 +43,9 @@ func (s *TunnelModeServer) Start() error {
 		if common.TraceEnabled() {
 			logs.Trace("new tcp connection,local port %d,client %d,remote address %s", s.task.Port, s.task.Client.Id, c.RemoteAddr())
 		}
+		defer s.task.Client.AddConn()
 		s.process(conn.NewConn(c), s)
-		s.task.Client.AddConn()
-	}, &s.listener)
-}
-
-//close
-func (s *TunnelModeServer) Close() error {
-	return s.listener.Close()
+	})
 }
 
 //web管理方式

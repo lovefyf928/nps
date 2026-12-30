@@ -47,11 +47,10 @@ const (
 )
 
 type Sock5ModeServer struct {
-	BaseServer
-	listener net.Listener
+	tcpTask
 }
 
-//req
+// req
 func (s *Sock5ModeServer) handleRequest(c net.Conn) {
 	/*
 		The SOCKS request is formed as follows:
@@ -84,7 +83,7 @@ func (s *Sock5ModeServer) handleRequest(c net.Conn) {
 	}
 }
 
-//reply
+// reply
 func (s *Sock5ModeServer) sendReply(c net.Conn, rep uint8) {
 	reply := []byte{
 		5,
@@ -157,7 +156,7 @@ func (s *Sock5ModeServer) doConnect(c net.Conn, command uint8) {
 	return
 }
 
-//conn
+// conn
 func (s *Sock5ModeServer) handleConnect(c net.Conn) {
 	s.doConnect(c, connectMethod)
 }
@@ -280,7 +279,7 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	}
 }
 
-//new conn
+// new conn
 func (s *Sock5ModeServer) handleConn(c net.Conn) {
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(c, buf); err != nil {
@@ -318,7 +317,7 @@ func (s *Sock5ModeServer) handleConn(c net.Conn) {
 	s.handleRequest(c)
 }
 
-//socks5 auth
+// socks5 auth
 func (s *Sock5ModeServer) Auth(c net.Conn) error {
 	header := []byte{0, 0}
 	if _, err := io.ReadAtLeast(c, header, 2); err != nil {
@@ -368,9 +367,11 @@ func (s *Sock5ModeServer) Auth(c net.Conn) error {
 	}
 }
 
-//start
-func (s *Sock5ModeServer) Start() error {
-	return conn.NewTcpListenerAndProcess(s.task.ServerIp+":"+strconv.Itoa(s.task.Port), func(c net.Conn) {
+// start
+func (s *Sock5ModeServer) Start() error { return runTask(s) }
+
+func (s *Sock5ModeServer) prepare() (func() error, error) {
+	return s.bind(func(c net.Conn) {
 		if err := s.CheckFlowAndConnNum(s.task.Client); err != nil {
 			logs.Warn("client id %d, task id %d, error %s, when socks5 connection", s.task.Client.Id, s.task.Id, err.Error())
 			c.Close()
@@ -382,18 +383,13 @@ func (s *Sock5ModeServer) Start() error {
 		defer s.task.Client.AddConn()
 		defer c.Close()
 		s.handleConn(c)
-	}, &s.listener)
+	})
 }
 
-//new
+// new
 func NewSock5ModeServer(bridge NetBridge, task *file.Tunnel) *Sock5ModeServer {
 	s := new(Sock5ModeServer)
 	s.bridge = bridge
 	s.task = task
 	return s
-}
-
-//close
-func (s *Sock5ModeServer) Close() error {
-	return s.listener.Close()
 }

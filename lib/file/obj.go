@@ -217,6 +217,12 @@ type Tunnel struct {
 	sync.RWMutex
 }
 
+func (s *Tunnel) Enabled() bool {
+	s.RLock()
+	defer s.RUnlock()
+	return s.Status
+}
+
 func (s *Tunnel) MarshalJSON() ([]byte, error) {
 	type wire Tunnel
 	s.RLock()

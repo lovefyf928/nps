@@ -31,17 +31,19 @@ func InitAllowPort() {
 	ports = common.GetPorts(p)
 }
 
+func PortAllowed(p int, m string) bool {
+	if m == "p2p" || m == "secret" {
+		return true
+	}
+	return p >= 0 && p <= 65535 && (len(ports) == 0 || common.InIntArr(ports, p))
+}
+
 func TestServerPort(p int, m string) (b bool) {
 	if m == "p2p" || m == "secret" {
 		return true
 	}
-	if p > 65535 || p < 0 {
+	if !PortAllowed(p, m) {
 		return false
-	}
-	if len(ports) != 0 {
-		if !common.InIntArr(ports, p) {
-			return false
-		}
 	}
 	if m == "udp" {
 		b = common.TestUdpPort(p)

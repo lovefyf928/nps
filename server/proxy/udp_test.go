@@ -27,19 +27,19 @@ func udpFixture(t *testing.T, b *udpBridge, max int) (*UdpModeServer, *net.UDPCo
 	t.Helper()
 	c := file.NewClient("", false, false)
 	c.MaxConn = max
-	s := NewUdpModeServer(b, &file.Tunnel{Client: c, Target: &file.Target{TargetStr: "127.0.0.1:1"}, Flow: new(file.Flow)})
-	l, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	s := NewUdpModeServer(b, &file.Tunnel{ServerIp: "127.0.0.1", Client: c, Target: &file.Target{TargetStr: "127.0.0.1:1"}, Flow: new(file.Flow)})
+	run, err := Prepare(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer, err := net.DialUDP("udp4", nil, l.LocalAddr().(*net.UDPAddr))
+	peer, err := net.DialUDP("udp4", nil, s.listener.LocalAddr().(*net.UDPAddr))
 	if err != nil {
-		l.Close()
+		s.Close()
 		t.Fatal(err)
 	}
 	peer.SetDeadline(time.Now().Add(4 * time.Second))
 	done := make(chan error, 1)
-	go func() { done <- s.serve(l) }()
+	go func() { done <- run() }()
 	t.Cleanup(func() {
 		s.Close()
 		peer.Close()
