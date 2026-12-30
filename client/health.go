@@ -80,8 +80,11 @@ func check(t *file.Health) {
 			client := &http.Client{}
 			client.Timeout = time.Duration(t.HealthCheckTimeout) * time.Second
 			rs, err = client.Get("http://" + v + t.HttpHealthUrl)
-			if err == nil && rs.StatusCode != 200 {
-				err = errors.New("status code is not match")
+			if err == nil {
+				rs.Body.Close()
+				if rs.StatusCode != http.StatusOK {
+					err = errors.New("status code is not match")
+				}
 			}
 		}
 		t.Lock()

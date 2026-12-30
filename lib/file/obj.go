@@ -1,12 +1,14 @@
 package file
 
 import (
+	"encoding/json"
 	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/rate"
 	"github.com/pkg/errors"
 )
@@ -207,7 +209,41 @@ type MultiAccount struct {
 	AccountMap map[string]string // multi account and pwd
 }
 
+// Target health changes, round robin selection and persistence share one lock.
+func (s *Target) MarshalJSON() ([]byte, error) {
+	type wire Target
+	s.RLock()
+	defer s.RUnlock()
+	return json.Marshal((*wire)(s))
+}
+
+func (s *Target) SetHealth(h *Health, addr string, online bool) {
+	if s == nil || addr == "" || !strings.Contains(s.TargetStr, addr) {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.TargetArr == nil {
+		s.TargetArr = common.TrimArr(strings.Split(s.TargetStr, "\n"))
+	}
+	if online {
+		if common.IsArrContains(h.HealthRemoveArr, addr) {
+			h.HealthRemoveArr = common.RemoveArrVal(h.HealthRemoveArr, addr)
+			if !common.IsArrContains(s.TargetArr, addr) {
+				s.TargetArr = append(s.TargetArr, addr)
+			}
+		}
+	} else if common.IsArrContains(s.TargetArr, addr) {
+		s.TargetArr = common.RemoveArrVal(s.TargetArr, addr)
+		if !common.IsArrContains(h.HealthRemoveArr, addr) {
+			h.HealthRemoveArr = append(h.HealthRemoveArr, addr)
+		}
+	}
+}
+
 func (s *Target) GetRandomTarget() (string, error) {
+	s.Lock()
+	defer s.Unlock()
 	if s.TargetArr == nil {
 		s.TargetArr = strings.Split(s.TargetStr, "\n")
 	}
@@ -217,8 +253,6 @@ func (s *Target) GetRandomTarget() (string, error) {
 	if len(s.TargetArr) == 0 {
 		return "", errors.New("all inward-bending targets are offline")
 	}
-	s.Lock()
-	defer s.Unlock()
 	if s.nowIndex >= len(s.TargetArr)-1 {
 		s.nowIndex = -1
 	}
