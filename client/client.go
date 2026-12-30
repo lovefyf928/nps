@@ -213,7 +213,7 @@ func (s *TRPClient) handleUdp(serverConn net.Conn) {
 		for {
 			n, raddr, err := local.ReadFrom(b)
 			if err != nil {
-				logs.Error("read data from remote server error", err.Error())
+				return
 			}
 			buf := bytes.Buffer{}
 			dgram := common.NewUDPDatagram(common.NewUDPHeader(0, 0, common.ToSocksAddr(raddr)), b[:n])
