@@ -67,9 +67,12 @@ func GetTaskStatus(path string) {
 	} else if b, err := c.GetShortContent(l); err != nil {
 		log.Fatalln(err)
 	} else {
-		arr := strings.Split(string(b), common.CONN_DATA_SEQ)
+		active := make(map[string]bool)
+		for _, remark := range strings.Split(string(b), common.CONN_DATA_SEQ) {
+			active[remark] = true
+		}
 		for _, v := range cnf.Hosts {
-			if common.InStrArr(arr, v.Remark) {
+			if active[v.Remark] {
 				log.Println(v.Remark, "ok")
 			} else {
 				log.Println(v.Remark, "not running")
@@ -77,8 +80,8 @@ func GetTaskStatus(path string) {
 		}
 		for _, v := range cnf.Tasks {
 			ports := common.GetPorts(v.Ports)
-			if v.Mode == "secret" {
-				ports = append(ports, 0)
+			if v.Mode == "secret" || v.Mode == "p2p" {
+				ports = []int{0}
 			}
 			for _, vv := range ports {
 				var remark string
@@ -87,7 +90,7 @@ func GetTaskStatus(path string) {
 				} else {
 					remark = v.Remark
 				}
-				if common.InStrArr(arr, remark) {
+				if active[remark] {
 					log.Println(remark, "ok")
 				} else {
 					log.Println(remark, "not running")
@@ -101,97 +104,99 @@ func GetTaskStatus(path string) {
 var errAdd = errors.New("The server returned an error, which port or host may have been occupied or not allowed to open.")
 
 func StartFromFile(path string) {
-	first := true
 	cnf, err := config.NewConfig(path)
 	if err != nil || cnf == nil || cnf.CommonConfig == nil {
 		logs.Error("Could not load configuration %s. Check the file and [common] section.", path)
 		return
 	}
 	logs.Info("Loading configuration file %s successfully", path)
-
-re:
-	if first || cnf.CommonConfig.AutoReconnection {
+	cfg := cnf.CommonConfig
+	for first := true; first || cfg.AutoReconnection; first = false {
 		if !first {
 			logs.Info("Reconnecting...")
-			time.Sleep(time.Second * 5)
+			time.Sleep(5 * time.Second)
 		}
-	} else {
-		return
+		c, err := NewConn(cfg.Tp, cfg.VKey, cfg.Server, common.WORK_CONFIG, cfg.ProxyUrl)
+		if err != nil {
+			logs.Error(err)
+			continue
+		}
+		key, shared, err := applyConfig(c, cnf)
+		if err != nil {
+			logs.Error(err)
+			continue
+		}
+		if shared {
+			if err := common.WritePrivateFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), func(w io.Writer) error {
+				_, err := io.WriteString(w, key)
+				return err
+			}); err != nil {
+				logs.Warn("Could not cache the temporary client key. The status command may be unavailable.")
+			}
+		}
+		// Do not start local listeners until all registrations have succeeded.
+		for _, task := range cnf.Tasks {
+			if task.Mode == "file" {
+				go startLocalFileServer(cfg, task, key)
+			}
+		}
+		for _, local := range cnf.LocalServer {
+			go StartLocalServer(local, cfg)
+		}
+		logs.Notice("Configuration applied. Use your configured credentials to sign in to the Web console.")
+		NewRPClient(cfg.Server, key, cfg.Tp, cfg.ProxyUrl, cnf, cfg.DisconnectTime).Start()
+		CloseLocalServer()
 	}
-	first = false
-	c, err := NewConn(cnf.CommonConfig.Tp, cnf.CommonConfig.VKey, cnf.CommonConfig.Server, common.WORK_CONFIG, cnf.CommonConfig.ProxyUrl)
-	if err != nil {
-		logs.Error(err)
-		goto re
-	}
-	var isPub bool
-	binary.Read(c, binary.LittleEndian, &isPub)
+}
 
-	// get tmp password
-	var b []byte
-	vkey := cnf.CommonConfig.VKey
-	if isPub {
-		// send global configuration to server and get status of config setting
+// Close the short-lived registration connection before starting the relay or
+// waiting for a retry. Each port in a range has a separate acknowledgement.
+func applyConfig(c *conn.Conn, cnf *config.Config) (string, bool, error) {
+	defer c.Close()
+	var shared bool
+	if err := binary.Read(c, binary.LittleEndian, &shared); err != nil {
+		return "", false, err
+	}
+	key := cnf.CommonConfig.VKey
+	if shared {
 		if _, err := c.SendInfo(cnf.CommonConfig.Client, common.NEW_CONF); err != nil {
-			logs.Error(err)
-			goto re
+			return "", false, err
 		}
 		if !c.GetAddStatus() {
-			logs.Error("the web_user may have been occupied!")
-			goto re
+			return "", false, errors.New("configuration registration was rejected")
 		}
-
-		if b, err = c.GetShortContent(16); err != nil {
-			logs.Error(err)
-			goto re
+		b, err := c.GetShortContent(16)
+		if err != nil {
+			return "", false, err
 		}
-		vkey = string(b)
-		if err := common.WritePrivateFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), func(w io.Writer) error {
-			_, err := io.WriteString(w, vkey)
-			return err
-		}); err != nil {
-			logs.Warn("Could not cache the temporary client key. The status command may be unavailable.")
-		}
+		key = string(b)
 	}
-
-	//send hosts to server
-	for _, v := range cnf.Hosts {
-		if _, err := c.SendInfo(v, common.NEW_HOST); err != nil {
-			logs.Error(err)
-			goto re
+	for _, h := range cnf.Hosts {
+		if _, err := c.SendInfo(h, common.NEW_HOST); err != nil {
+			return "", false, err
 		}
 		if !c.GetAddStatus() {
-			logs.Error(errAdd, v.Host)
-			goto re
+			return "", false, errAdd
 		}
 	}
-
-	//send  task to server
-	for _, v := range cnf.Tasks {
-		if _, err := c.SendInfo(v, common.NEW_TASK); err != nil {
-			logs.Error(err)
-			goto re
+	for _, task := range cnf.Tasks {
+		if _, err := c.SendInfo(task, common.NEW_TASK); err != nil {
+			return "", false, err
 		}
-		if !c.GetAddStatus() {
-			logs.Error(errAdd, v.Ports, v.Remark)
-			goto re
+		count := len(common.GetPorts(task.Ports))
+		if task.Mode == "secret" || task.Mode == "p2p" {
+			count = 1
 		}
-		if v.Mode == "file" {
-			//start local file server
-			go startLocalFileServer(cnf.CommonConfig, v, vkey)
+		if count == 0 {
+			return "", false, errAdd
+		}
+		for i := 0; i < count; i++ {
+			if !c.GetAddStatus() {
+				return "", false, errAdd
+			}
 		}
 	}
-
-	//create local server secret or p2p
-	for _, v := range cnf.LocalServer {
-		go StartLocalServer(v, cnf.CommonConfig)
-	}
-
-	c.Close()
-	logs.Notice("Configuration applied. Use your configured credentials to sign in to the Web console.")
-	NewRPClient(cnf.CommonConfig.Server, vkey, cnf.CommonConfig.Tp, cnf.CommonConfig.ProxyUrl, cnf, cnf.CommonConfig.DisconnectTime).Start()
-	CloseLocalServer()
-	goto re
+	return key, shared, nil
 }
 
 // Create a new connection with the server and verify it
@@ -259,7 +264,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 	}
 	if s, err := c.ReadFlag(); err != nil {
 		return nil, err
-	} else if s == common.VERIFY_EER {
+	} else if s != common.VERIFY_SUCCESS {
 		return nil, errors.New("server rejected the verification key")
 	}
 	if _, err := c.Write([]byte(connType)); err != nil {
