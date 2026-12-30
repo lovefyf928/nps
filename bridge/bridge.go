@@ -23,6 +23,7 @@ import (
 )
 
 type Client struct {
+	mu        sync.RWMutex
 	tunnel    *nps_mux.Mux
 	signal    *conn.Conn
 	file      *nps_mux.Mux
@@ -39,8 +40,15 @@ func NewClient(t, f *nps_mux.Mux, s *conn.Conn, vs string) *Client {
 	}
 }
 
+func (c *Client) ClientVersion() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.Version
+}
+
 type Bridge struct {
-	TunnelPort     int //通信隧道端口
+	clientsMu      sync.Mutex // serialize reconnects and removal, never held for I/O
+	TunnelPort     int        //通信隧道端口
 	Client         sync.Map
 	Register       sync.Map
 	tunnelType     string //bridge type kcp or tcp
@@ -49,11 +57,11 @@ type Bridge struct {
 	CloseClient    chan int
 	SecretChan     chan *conn.Secret
 	ipVerify       bool
-	runList        sync.Map //map[int]interface{}
+	runList        *sync.Map //map[int]interface{}
 	disconnectTime int
 }
 
-func NewTunnel(tunnelPort int, tunnelType string, ipVerify bool, runList sync.Map, disconnectTime int) *Bridge {
+func NewTunnel(tunnelPort int, tunnelType string, ipVerify bool, runList *sync.Map, disconnectTime int) *Bridge {
 	return &Bridge{
 		TunnelPort:     tunnelPort,
 		tunnelType:     tunnelType,
@@ -88,7 +96,7 @@ func (s *Bridge) StartTunnel() error {
 	return nil
 }
 
-//get health information form client
+// get health information form client
 func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn) {
 	for {
 		info, online, err := c.GetHealthInfo()
@@ -113,10 +121,10 @@ func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn) {
 			return true
 		})
 	}
-	s.DelClient(id)
+	s.delClient(id, c)
 }
 
-//验证失败，返回错误验证flag，并且关闭连接
+// 验证失败，返回错误验证flag，并且关闭连接
 func (s *Bridge) verifyError(c *conn.Conn) {
 	c.Write([]byte(common.VERIFY_EER))
 }
@@ -172,21 +180,62 @@ func (s *Bridge) cliProcess(c *conn.Conn) {
 }
 
 func (s *Bridge) DelClient(id int) {
-	if v, ok := s.Client.Load(id); ok {
-		if v.(*Client).signal != nil {
-			v.(*Client).signal.Close()
-		}
-		s.Client.Delete(id)
-		if file.GetDb().IsPubClient(id) {
-			return
-		}
-		if c, err := file.GetDb().GetClient(id); err == nil {
-			s.CloseClient <- c.Id
-		}
+	s.delClient(id, nil)
+}
+
+func (s *Bridge) delClient(id int, expected *conn.Conn) {
+	s.clientsMu.Lock()
+	v, ok := s.Client.Load(id)
+	if !ok {
+		s.clientsMu.Unlock()
+		return
+	}
+	client := v.(*Client)
+	client.mu.RLock()
+	signal := client.signal
+	client.mu.RUnlock()
+	// A health reader from the previous connection must not tear down a
+	// replacement that has already been registered.
+	if expected != nil && signal != expected {
+		s.clientsMu.Unlock()
+		return
+	}
+	s.Client.Delete(id)
+	s.clientsMu.Unlock()
+	if signal != nil {
+		signal.Close()
+	}
+	if c, err := file.GetDb().GetClient(id); err == nil && !c.NoDisplay {
+		s.CloseClient <- c.Id
 	}
 }
 
-//use different
+func (s *Bridge) attach(id int, next *Client) {
+	s.clientsMu.Lock()
+	v, loaded := s.Client.LoadOrStore(id, next)
+	var previous *conn.Conn
+	if loaded {
+		c := v.(*Client)
+		c.mu.Lock()
+		switch {
+		case next.signal != nil:
+			previous, c.signal = c.signal, next.signal
+			c.Version = next.Version
+		case next.tunnel != nil:
+			c.tunnel = next.tunnel
+		case next.file != nil:
+			c.file = next.file
+		}
+		c.retryTime = 0
+		c.mu.Unlock()
+	}
+	s.clientsMu.Unlock()
+	if previous != nil {
+		previous.WriteClose()
+	}
+}
+
+// use different
 func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 	isPub := file.GetDb().IsPubClient(id)
 	switch typeVal {
@@ -202,23 +251,22 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 			_ = tcpConn.SetKeepAlivePeriod(5 * time.Second)
 		}
 		//the vKey connect by another ,close the client of before
-		if v, ok := s.Client.LoadOrStore(id, NewClient(nil, nil, c, vs)); ok {
-			if v.(*Client).signal != nil {
-				v.(*Client).signal.WriteClose()
-			}
-			v.(*Client).signal = c
-			v.(*Client).Version = vs
-		}
+		s.attach(id, NewClient(nil, nil, c, vs))
 		go s.GetHealthFromClient(id, c)
 		logs.Info("clientId %d connection succeeded, address:%s ", id, c.Conn.RemoteAddr())
 	case common.WORK_CHAN:
 		muxConn := nps_mux.NewMux(c.Conn, s.tunnelType, s.disconnectTime)
-		if v, ok := s.Client.LoadOrStore(id, NewClient(muxConn, nil, nil, vs)); ok {
-			v.(*Client).tunnel = muxConn
-		}
+		s.attach(id, NewClient(muxConn, nil, nil, vs))
 	case common.WORK_CONFIG:
 		client, err := file.GetDb().GetClient(id)
-		if err != nil || (!isPub && !client.ConfigConnAllow) {
+		if err != nil {
+			c.Close()
+			return
+		}
+		client.RLock()
+		allowed := isPub || client.ConfigConnAllow
+		client.RUnlock()
+		if !allowed {
 			c.Close()
 			return
 		}
@@ -234,9 +282,7 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 		}
 	case common.WORK_FILE:
 		muxConn := nps_mux.NewMux(c.Conn, s.tunnelType, s.disconnectTime)
-		if v, ok := s.Client.LoadOrStore(id, NewClient(nil, muxConn, nil, vs)); ok {
-			v.(*Client).file = muxConn
-		}
+		s.attach(id, NewClient(nil, muxConn, nil, vs))
 	case common.WORK_P2P:
 		//read md5 secret
 		if b, err := c.GetShortContent(32); err != nil {
@@ -248,14 +294,22 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 				return
 			} else {
 				//向密钥对应的客户端发送与服务端udp建立连接信息，地址，密钥
-				v.(*Client).signal.Write([]byte(common.NEW_UDP_CONN))
+				client := v.(*Client)
+				client.mu.RLock()
+				signal := client.signal
+				client.mu.RUnlock()
+				if signal == nil {
+					c.Close()
+					return
+				}
+				signal.Write([]byte(common.NEW_UDP_CONN))
 				svrAddr := beego.AppConfig.String("p2p_ip") + ":" + beego.AppConfig.String("p2p_port")
 				if err != nil {
 					logs.Warn("get local udp addr error")
 					return
 				}
-				v.(*Client).signal.WriteLenContent([]byte(svrAddr))
-				v.(*Client).signal.WriteLenContent(b)
+				signal.WriteLenContent([]byte(svrAddr))
+				signal.WriteLenContent(b)
 				//向该请求者发送建立连接请求,服务器地址
 				c.WriteLenContent([]byte(svrAddr))
 			}
@@ -265,7 +319,7 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 	return
 }
 
-//register ip
+// register ip
 func (s *Bridge) register(c *conn.Conn) {
 	var hour int32
 	if err := binary.Read(c, binary.LittleEndian, &hour); err == nil {
@@ -291,12 +345,13 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 				}
 			}
 		}
-		var tunnel *nps_mux.Mux
+		client := v.(*Client)
+		client.mu.RLock()
+		tunnel := client.tunnel
 		if t != nil && t.Mode == "file" {
-			tunnel = v.(*Client).file
-		} else {
-			tunnel = v.(*Client).tunnel
+			tunnel = client.file
 		}
+		client.mu.RUnlock()
 		if tunnel == nil {
 			err = errors.New("the client connect error")
 			return
@@ -311,6 +366,7 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 			return
 		}
 		if _, err = conn.NewConn(target).SendInfo(link, ""); err != nil {
+			target.Close()
 			logs.Info("new connect error ,the target %s refuse to connect", link.Host)
 			return
 		}
@@ -329,6 +385,8 @@ func (s *Bridge) ping() {
 			arr := make([]int, 0)
 			s.Client.Range(func(key, value interface{}) bool {
 				v := value.(*Client)
+				v.mu.Lock()
+				defer v.mu.Unlock()
 				if v.tunnel == nil || v.signal == nil {
 					v.retryTime += 1
 					if v.retryTime >= 3 {
@@ -349,7 +407,7 @@ func (s *Bridge) ping() {
 	}
 }
 
-//get config and add task from client config
+// get config and add task from client config
 func (s *Bridge) getConfig(c *conn.Conn, isPub bool, client *file.Client) {
 	var fail bool
 loop:
@@ -399,8 +457,11 @@ loop:
 					break loop
 				}
 				c.WriteAddOk()
-				c.Write([]byte(client.VerifyKey))
-				s.Client.Store(client.Id, NewClient(nil, nil, nil, ""))
+				client.RLock()
+				key := client.VerifyKey
+				client.RUnlock()
+				c.Write([]byte(key))
+				s.attach(client.Id, NewClient(nil, nil, nil, ""))
 			}
 		case common.NEW_HOST:
 			h, err := c.GetHostInfo()

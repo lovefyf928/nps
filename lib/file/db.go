@@ -20,7 +20,7 @@ var (
 	once sync.Once
 )
 
-//init csv from file
+// init csv from file
 func GetDb() *DbUtils {
 	once.Do(func() {
 		jsonDb := NewJsonDb(common.GetRunPath())
@@ -32,7 +32,7 @@ func GetDb() *DbUtils {
 	return Db
 }
 
-func GetMapKeys(m sync.Map, isSort bool, sortKey, order string) (keys []int) {
+func GetMapKeys(m *sync.Map, isSort bool, sortKey, order string) (keys []int) {
 	if sortKey != "" && isSort {
 		return sortClientByKey(m, sortKey, order)
 	}
@@ -47,7 +47,7 @@ func GetMapKeys(m sync.Map, isSort bool, sortKey, order string) (keys []int) {
 func (s *DbUtils) GetClientList(start, length int, search, sort, order string, clientId int) ([]*Client, int) {
 	list := make([]*Client, 0)
 	var cnt int
-	keys := GetMapKeys(s.JsonDb.Clients, true, sort, order)
+	keys := GetMapKeys(&s.JsonDb.Clients, true, sort, order)
 	for _, key := range keys {
 		if value, ok := s.JsonDb.Clients.Load(key); ok {
 			v := value.(*Client)
@@ -57,8 +57,13 @@ func (s *DbUtils) GetClientList(start, length int, search, sort, order string, c
 			if clientId != 0 && clientId != v.Id {
 				continue
 			}
-			if search != "" && !(v.Id == common.GetIntNoErrByStr(search) || strings.Contains(v.VerifyKey, search) || strings.Contains(v.Remark, search)) {
-				continue
+			if search != "" && v.Id != common.GetIntNoErrByStr(search) {
+				v.RLock()
+				match := strings.Contains(v.VerifyKey, search) || strings.Contains(v.Remark, search)
+				v.RUnlock()
+				if !match {
+					continue
+				}
 			}
 			cnt++
 			if start--; start < 0 {
@@ -75,8 +80,17 @@ func (s *DbUtils) GetIdByVerifyKey(vKey string, addr string) (id int, err error)
 	var exist bool
 	s.JsonDb.Clients.Range(func(key, value interface{}) bool {
 		v := value.(*Client)
-		if common.Getverifyval(v.VerifyKey) == vKey && v.Status {
+		v.RLock()
+		match := common.Getverifyval(v.VerifyKey) == vKey && v.Status
+		v.RUnlock()
+		if match {
+			v.Lock()
+			if common.Getverifyval(v.VerifyKey) != vKey || !v.Status {
+				v.Unlock()
+				return true
+			}
 			v.Addr = common.GetIpByAddr(addr)
+			v.Unlock()
 			id = v.Id
 			exist = true
 			return false
@@ -103,23 +117,28 @@ func (s *DbUtils) NewTask(t *Tunnel) (err error) {
 	}
 	t.Flow = new(Flow)
 	s.JsonDb.Tasks.Store(t.Id, t)
-	s.JsonDb.StoreTasksToJsonFile()
+	if !t.NoStore {
+		s.JsonDb.StoreTasksToJsonFile()
+	}
 	return
 }
 
 func (s *DbUtils) UpdateTask(t *Tunnel) error {
 	s.JsonDb.Tasks.Store(t.Id, t)
-	s.JsonDb.StoreTasksToJsonFile()
+	if !t.NoStore {
+		s.JsonDb.StoreTasksToJsonFile()
+	}
 	return nil
 }
 
 func (s *DbUtils) DelTask(id int) error {
-	s.JsonDb.Tasks.Delete(id)
-	s.JsonDb.StoreTasksToJsonFile()
+	if v, ok := s.JsonDb.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
+		s.JsonDb.StoreTasksToJsonFile()
+	}
 	return nil
 }
 
-//md5 password
+// md5 password
 func (s *DbUtils) GetTaskByMd5Password(p string) (t *Tunnel) {
 	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
 		if crypt.Md5(value.(*Tunnel).Password) == p {
@@ -210,7 +229,7 @@ func (s *DbUtils) saveHost(t *Host, update bool) error {
 func (s *DbUtils) GetHost(start, length int, id int, search string) ([]*Host, int) {
 	list := make([]*Host, 0)
 	var cnt int
-	keys := GetMapKeys(s.JsonDb.Hosts, false, "", "")
+	keys := GetMapKeys(&s.JsonDb.Hosts, false, "", "")
 	for _, key := range keys {
 		if value, ok := s.JsonDb.Hosts.Load(key); ok {
 			v := value.(*Host)
@@ -231,10 +250,15 @@ func (s *DbUtils) GetHost(start, length int, id int, search string) ([]*Host, in
 }
 
 func (s *DbUtils) DelClient(id int) error {
-	if v, ok := s.JsonDb.Clients.LoadAndDelete(id); ok && v.(*Client).Rate != nil {
-		v.(*Client).Rate.Stop()
+	if v, ok := s.JsonDb.Clients.LoadAndDelete(id); ok {
+		c := v.(*Client)
+		if c.Rate != nil {
+			c.Rate.Stop()
+		}
+		if !c.NoStore {
+			s.JsonDb.StoreClientsToJsonFile()
+		}
 	}
-	s.JsonDb.StoreClientsToJsonFile()
 	return nil
 }
 
@@ -265,7 +289,9 @@ reset:
 		c.Flow = new(Flow)
 	}
 	s.JsonDb.Clients.Store(c.Id, c)
-	s.JsonDb.StoreClientsToJsonFile()
+	if !c.NoStore {
+		s.JsonDb.StoreClientsToJsonFile()
+	}
 	return nil
 }
 
@@ -273,6 +299,8 @@ func (s *DbUtils) VerifyVkey(vkey string, id int) (res bool) {
 	res = true
 	s.JsonDb.Clients.Range(func(key, value interface{}) bool {
 		v := value.(*Client)
+		v.RLock()
+		defer v.RUnlock()
 		if v.VerifyKey == vkey && v.Id != id {
 			res = false
 			return false
@@ -286,6 +314,8 @@ func (s *DbUtils) VerifyUserName(username string, id int) (res bool) {
 	res = true
 	s.JsonDb.Clients.Range(func(key, value interface{}) bool {
 		v := value.(*Client)
+		v.RLock()
+		defer v.RUnlock()
 		if v.WebUserName == username && v.Id != id {
 			res = false
 			return false
@@ -324,6 +354,8 @@ func (s *DbUtils) GetClientIdByVkey(vkey string) (id int, err error) {
 	var exist bool
 	s.JsonDb.Clients.Range(func(key, value interface{}) bool {
 		v := value.(*Client)
+		v.RLock()
+		defer v.RUnlock()
 		if crypt.Md5(v.VerifyKey) == vkey {
 			exist = true
 			id = v.Id

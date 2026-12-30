@@ -216,7 +216,8 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	s.sendUdpReply(c, reply, succeeded, common.GetServerIpByClientIp(c.RemoteAddr().(*net.TCPAddr).IP))
 	defer reply.Close()
 	// new a tunnel to client
-	link := conn.NewLink("udp5", "", s.task.Client.Cnf.Crypt, s.task.Client.Cnf.Compress, c.RemoteAddr().String(), false)
+	cfg := s.task.Client.Config()
+	link := conn.NewLink("udp5", "", cfg.Crypt, cfg.Compress, c.RemoteAddr().String(), false)
 	target, err := s.bridge.SendLinkInfo(s.task.Client.Id, link, s.task)
 	if err != nil {
 		logs.Warn("get connection from client id %d  error %s", s.task.Client.Id, err.Error())
@@ -302,7 +303,8 @@ func (s *Sock5ModeServer) handleConn(c net.Conn) {
 		c.Close()
 		return
 	}
-	if (s.task.Client.Cnf.U != "" && s.task.Client.Cnf.P != "") || (s.task.MultiAccount != nil && len(s.task.MultiAccount.AccountMap) > 0) {
+	cfg := s.task.Client.Config()
+	if (cfg.U != "" && cfg.P != "") || (s.task.MultiAccount != nil && len(s.task.MultiAccount.AccountMap) > 0) {
 		buf[1] = UserPassAuth
 		c.Write(buf)
 		if err := s.Auth(c); err != nil {
@@ -350,8 +352,8 @@ func (s *Sock5ModeServer) Auth(c net.Conn) error {
 			return errors.New("验证不通过")
 		}
 	} else {
-		U = s.task.Client.Cnf.U
-		P = s.task.Client.Cnf.P
+		cfg := s.task.Client.Config()
+		U, P = cfg.U, cfg.P
 	}
 
 	if string(user) == U && string(pass) == P {

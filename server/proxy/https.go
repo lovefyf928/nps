@@ -117,7 +117,8 @@ func (https *HttpsServer) handleHttps(c net.Conn) {
 		return
 	}
 	defer host.Client.AddConn()
-	if err = https.auth(r, conn.NewConn(c), host.Client.Cnf.U, host.Client.Cnf.P); err != nil {
+	cfg := host.Client.Config()
+	if err = https.auth(r, conn.NewConn(c), cfg.U, cfg.P); err != nil {
 		logs.Warn("auth error", err, r.RemoteAddr)
 		return
 	}
