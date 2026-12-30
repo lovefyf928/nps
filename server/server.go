@@ -31,7 +31,9 @@ func InitFromCsv() {
 	//Add a public password
 	if vkey := beego.AppConfig.String("public_vkey"); vkey != "" {
 		c := file.NewClient(vkey, true, true)
-		file.GetDb().NewClient(c)
+		if err := file.GetDb().NewClient(c); err != nil {
+			logs.Error("Could not register the shared configuration key: %v", err)
+		}
 	}
 	//Initialize services in server-side files
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
@@ -64,10 +66,10 @@ func DealBridgeTask() {
 					go proxy.NewBaseServer(Bridge, t).DealClient(s.Conn, t.Client, t.Target.TargetStr, nil, common.CONN_TCP, nil, t.Flow, t.Target.LocalProxy)
 				} else {
 					s.Conn.Close()
-					logs.Trace("This key %s cannot be processed,status is close", s.Password)
+					logs.Trace("Secret connection rejected: task is disabled")
 				}
 			} else {
-				logs.Trace("This key %s cannot be processed", s.Password)
+				logs.Trace("Secret connection rejected")
 				s.Conn.Close()
 			}
 		}

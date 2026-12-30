@@ -28,6 +28,7 @@ type JsonDb struct {
 	hostMu           sync.Mutex
 	routes           atomic.Value // *hostIndex, published after a complete rebuild
 	Clients          sync.Map
+	clientMu         sync.Mutex // serialize username and verification key changes
 	RunPath          string
 	ClientIncreaseId int32  //client increased id
 	TaskIncreaseId   int32  //task increased id

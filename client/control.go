@@ -31,8 +31,8 @@ import (
 
 func GetTaskStatus(path string) {
 	cnf, err := config.NewConfig(path)
-	if err != nil {
-		log.Fatalln(err)
+	if err != nil || cnf == nil || cnf.CommonConfig == nil {
+		log.Fatalln("Unable to load the configuration or missing [common] section")
 	}
 	c, err := NewConn(cnf.CommonConfig.Tp, cnf.CommonConfig.VKey, cnf.CommonConfig.Server, common.WORK_CONFIG, cnf.CommonConfig.ProxyUrl)
 	if err != nil {
@@ -90,9 +90,9 @@ var errAdd = errors.New("The server returned an error, which port or host may ha
 func StartFromFile(path string) {
 	first := true
 	cnf, err := config.NewConfig(path)
-	if err != nil || cnf.CommonConfig == nil {
-		logs.Error("Config file %s loading error %s", path, err.Error())
-		os.Exit(0)
+	if err != nil || cnf == nil || cnf.CommonConfig == nil {
+		logs.Error("Could not load configuration %s. Check the file and [common] section.", path)
+		return
 	}
 	logs.Info("Loading configuration file %s successfully", path)
 
@@ -170,11 +170,7 @@ re:
 	}
 
 	c.Close()
-	if cnf.CommonConfig.Client.WebUserName == "" || cnf.CommonConfig.Client.WebPassword == "" {
-		logs.Notice("web access login username:user password:%s", vkey)
-	} else {
-		logs.Notice("web access login username:%s password:%s", cnf.CommonConfig.Client.WebUserName, cnf.CommonConfig.Client.WebPassword)
-	}
+	logs.Notice("Configuration applied. Use your configured credentials to sign in to the Web console.")
 	NewRPClient(cnf.CommonConfig.Server, vkey, cnf.CommonConfig.Tp, cnf.CommonConfig.ProxyUrl, cnf, cnf.CommonConfig.DisconnectTime).Start()
 	CloseLocalServer()
 	goto re
@@ -189,7 +185,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 		if proxyUrl != "" {
 			u, er := url.Parse(proxyUrl)
 			if er != nil {
-				return nil, er
+				return nil, errors.New("invalid proxy URL")
 			}
 			switch u.Scheme {
 			case "socks5":
@@ -246,7 +242,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 	if s, err := c.ReadFlag(); err != nil {
 		return nil, err
 	} else if s == common.VERIFY_EER {
-		return nil, errors.New(fmt.Sprintf("Validation key %s incorrect", vkey))
+		return nil, errors.New("server rejected the verification key")
 	}
 	if _, err := c.Write([]byte(connType)); err != nil {
 		return nil, err

@@ -2,7 +2,6 @@ package file
 
 import (
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -107,7 +106,7 @@ func (s *DbUtils) NewTask(t *Tunnel) (err error) {
 	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
 		v := value.(*Tunnel)
 		if (v.Mode == "secret" || v.Mode == "p2p") && v.Password == t.Password {
-			err = errors.New(fmt.Sprintf("secret mode keys %s must be unique", t.Password))
+			err = errors.New("secret mode keys must be unique")
 			return false
 		}
 		return true
@@ -263,27 +262,45 @@ func (s *DbUtils) DelClient(id int) error {
 }
 
 func (s *DbUtils) NewClient(c *Client) error {
-	var isNotSet bool
+	if c == nil {
+		return errors.New("missing client")
+	}
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	if c.Id == 0 {
+		for {
+			c.Id = int(s.JsonDb.GetClientId())
+			if _, exists := s.JsonDb.Clients.Load(c.Id); !exists {
+				break
+			}
+		}
+	} else if _, exists := s.JsonDb.Clients.Load(c.Id); exists {
+		return errors.New("client id already in use")
+	}
 	if c.WebUserName != "" && !s.VerifyUserName(c.WebUserName, c.Id) {
 		return errors.New("web login username duplicate, please reset")
 	}
-reset:
-	if c.VerifyKey == "" || isNotSet {
-		isNotSet = true
-		c.VerifyKey = crypt.GetRandomString(16)
-	}
-	if !s.VerifyVkey(c.VerifyKey, c.Id) {
-		if isNotSet {
-			goto reset
+	if c.VerifyKey == "" {
+		for {
+			c.VerifyKey = crypt.GetRandomString(16)
+			if c.VerifyKey == "" {
+				return errors.New("could not generate a client key")
+			}
+			if s.VerifyVkey(c.VerifyKey, c.Id) {
+				break
+			}
 		}
+	} else if strings.TrimSpace(c.VerifyKey) == "" {
+		return errors.New("client key must not be blank")
+	} else if !s.VerifyVkey(c.VerifyKey, c.Id) {
 		return errors.New("Vkey duplicate, please reset")
+	}
+	if c.Cnf == nil {
+		c.Cnf = new(Config)
 	}
 	c.Rate = nil
 	if err := c.SetRateLimit(c.RateLimit); err != nil {
 		return err
-	}
-	if c.Id == 0 {
-		c.Id = int(s.JsonDb.GetClientId())
 	}
 	if c.Flow == nil {
 		c.Flow = new(Flow)
