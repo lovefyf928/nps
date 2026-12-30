@@ -48,6 +48,7 @@ func authContext(t *testing.T, form url.Values) *context.Context {
 }
 
 func TestWebLogin(t *testing.T) {
+	setupLoginManager(t)
 	old := server.Bridge
 	server.Bridge = &bridge.Bridge{}
 	t.Cleanup(func() { server.Bridge = old })
@@ -73,7 +74,10 @@ func TestWebLogin(t *testing.T) {
 			ctx := authContext(t, tc.form)
 			ip := ctx.Input.IP()
 			t.Cleanup(func() {
-				ipRecord.Delete(ip)
+				if stored := ctx.Input.CruSession; stored != nil {
+					p, _ := session.GetProvider("memory")
+					p.SessionDestroy(stored.SessionID())
+				}
 				server.Bridge.Register.Delete(ip)
 			})
 			c := new(LoginController)

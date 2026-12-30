@@ -1,10 +1,11 @@
 package controllers
 
 import (
-	"math/rand"
+	"crypto/subtle"
 	"net"
+	"net/http"
+	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"ehang.io/nps/lib/common"
@@ -15,13 +16,6 @@ import (
 
 type LoginController struct {
 	beego.Controller
-}
-
-var ipRecord sync.Map
-
-type record struct {
-	hasLoginFailTimes int
-	lastLoginTime     time.Time
 }
 
 func (self *LoginController) Index() {
@@ -45,67 +39,98 @@ func hasWebCredentials(username, password string) bool {
 	return strings.TrimSpace(username) != "" && strings.TrimSpace(password) != ""
 }
 
-func (self *LoginController) doLogin(username, password string) bool {
-	clearIprecord()
-	ip, _, _ := net.SplitHostPort(self.Ctx.Request.RemoteAddr)
-	if v, ok := ipRecord.Load(ip); ok {
-		vv := v.(*record)
-		if (time.Now().Unix() - vv.lastLoginTime.Unix()) >= 60 {
-			vv.hasLoginFailTimes = 0
-		}
-		if vv.hasLoginFailTimes >= 10 {
-			return false
-		}
-	}
-	var auth bool
-	provided := hasWebCredentials(username, password)
-	if provided && password == beego.AppConfig.String("web_password") && username == beego.AppConfig.String("web_username") {
-		self.SetSession("isAdmin", true)
-		self.DelSession("clientId")
-		self.DelSession("username")
-		auth = true
-		server.Bridge.Register.Store(common.GetIpByAddr(self.Ctx.Input.IP()), time.Now().Add(time.Hour*time.Duration(2)))
-	}
-	b, err := beego.AppConfig.Bool("allow_user_login")
-	if provided && err == nil && b && !auth {
-		file.GetDb().JsonDb.Clients.Range(func(key, value interface{}) bool {
-			v := value.(*file.Client)
-			if !v.Status || v.NoDisplay {
-				return true
-			}
-			if v.WebUserName == "" && v.WebPassword == "" {
-				if username != "user" || v.VerifyKey != password {
-					return true
-				} else {
-					auth = true
-				}
-			}
-			if !auth && v.WebPassword == password && v.WebUserName == username {
-				auth = true
-			}
-			if auth {
-				self.SetSession("isAdmin", false)
-				self.SetSession("clientId", v.Id)
-				self.SetSession("username", v.WebUserName)
-				return false
-			}
-			return true
-		})
-	}
-	if auth {
-		self.SetSession("auth", true)
-		ipRecord.Delete(ip)
-		return true
-
-	}
-	if v, load := ipRecord.LoadOrStore(ip, &record{hasLoginFailTimes: 1, lastLoginTime: time.Now()}); load {
-		vv := v.(*record)
-		vv.lastLoginTime = time.Now()
-		vv.hasLoginFailTimes += 1
-		ipRecord.Store(ip, vv)
-	}
-	return false
+type webIdentity struct {
+	admin bool
+	id    int
+	name  string
 }
+
+func authenticateWeb(username, password string) (webIdentity, bool) {
+	if !hasWebCredentials(username, password) {
+		return webIdentity{}, false
+	}
+	if username == beego.AppConfig.String("web_username") && samePassword(password, beego.AppConfig.String("web_password")) {
+		return webIdentity{admin: true}, true
+	}
+	if enabled, err := beego.AppConfig.Bool("allow_user_login"); err != nil || !enabled {
+		return webIdentity{}, false
+	}
+	var user webIdentity
+	var authenticated bool
+	file.GetDb().JsonDb.Clients.Range(func(_, value interface{}) bool {
+		user, authenticated = clientIdentity(value.(*file.Client), username, password)
+		return !authenticated
+	})
+	return user, authenticated
+}
+
+func samePassword(provided, expected string) bool {
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+func clientIdentity(v *file.Client, username, password string) (webIdentity, bool) {
+	v.RLock()
+	defer v.RUnlock()
+	if !v.Status || v.NoDisplay {
+		return webIdentity{}, false
+	}
+	name, secret := v.WebUserName, v.WebPassword
+	if name == "" && secret == "" {
+		name, secret = "user", v.VerifyKey
+	}
+	if username != name || !hasWebCredentials(name, secret) || !samePassword(password, secret) {
+		return webIdentity{}, false
+	}
+	return webIdentity{id: v.Id, name: v.WebUserName}, true
+}
+
+// Create a new session store for the authenticated identity. Concurrent
+// requests using the previous cookie must not see its new permissions.
+func (self *LoginController) startLoginSession() bool {
+	manager := beego.GlobalSessions
+	if manager == nil {
+		return false
+	}
+	ctx := self.Ctx
+	if ctx.Input.CruSession != nil {
+		self.DestroySession()
+		self.CruSession = nil
+	}
+	// Start without accepting an ID from the old request.
+	req := &http.Request{Header: make(http.Header), URL: &url.URL{}, TLS: ctx.Request.TLS}
+	store, err := manager.SessionStart(ctx.ResponseWriter, req)
+	if err != nil || store == nil {
+		return false
+	}
+	ctx.Input.CruSession, self.CruSession = store, store
+	return true
+}
+
+func (self *LoginController) doLogin(username, password string) (ok bool) {
+	ip, _, err := net.SplitHostPort(self.Ctx.Request.RemoteAddr)
+	if err != nil {
+		ip = self.Ctx.Request.RemoteAddr
+	}
+	attempt := ipRecord.begin(ip, time.Now())
+	if attempt == nil {
+		return false
+	}
+	defer func() { ipRecord.finish(attempt, ok, time.Now()) }()
+	user, valid := authenticateWeb(username, password)
+	if !valid || !self.startLoginSession() {
+		return false
+	}
+	self.SetSession("isAdmin", user.admin)
+	if user.admin {
+		server.Bridge.Register.Store(common.GetIpByAddr(self.Ctx.Input.IP()), time.Now().Add(2*time.Hour))
+	} else {
+		self.SetSession("clientId", user.id)
+		self.SetSession("username", user.name)
+	}
+	self.SetSession("auth", true)
+	return true
+}
+
 func (self *LoginController) Register() {
 	if self.Ctx.Request.Method == "GET" {
 		self.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
@@ -140,20 +165,9 @@ func (self *LoginController) Register() {
 }
 
 func (self *LoginController) Out() {
-	self.SetSession("auth", false)
-	self.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
-}
-
-func clearIprecord() {
-	rand.Seed(time.Now().UnixNano())
-	x := rand.Intn(100)
-	if x == 1 {
-		ipRecord.Range(func(key, value interface{}) bool {
-			v := value.(*record)
-			if time.Now().Unix()-v.lastLoginTime.Unix() >= 60 {
-				ipRecord.Delete(key)
-			}
-			return true
-		})
+	if self.Ctx.Input.CruSession != nil {
+		self.DestroySession()
+		self.CruSession = nil
 	}
+	self.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
 }
