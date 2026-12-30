@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"ehang.io/nps/lib/file"
@@ -35,6 +36,9 @@ func addTask(t *file.Tunnel) error {
 		return errors.New("task is already running")
 	}
 	if t.Mode == "secret" || t.Mode == "p2p" {
+		if strings.TrimSpace(t.Password) == "" {
+			return errors.New("a non-blank password is required for secret and P2P tasks")
+		}
 		RunList.Store(t.Id, nil)
 		return nil
 	}
@@ -150,18 +154,32 @@ func editTask(db *file.DbUtils, next *file.Tunnel) error {
 	prev.RUnlock()
 	next.Status = true
 	_, running := RunList.Load(prev.Id)
-	if running {
-		if err := stopTask(prev.Id); err != nil {
+	var stopped, started bool
+	err = db.ReplaceTask(next, func() error {
+		if running {
+			if err := stopTask(prev.Id); err != nil {
+				return err
+			}
+			stopped = true
+		}
+		if err := addTask(next); err != nil {
 			return err
 		}
+		started = true
+		return nil
+	})
+	if err == nil {
+		return nil
 	}
-	if err := addTask(next); err != nil {
-		if running {
-			if restoreErr := addTask(prev); restoreErr != nil {
-				return fmt.Errorf("could not edit task: %v, could not restore: %w", err, restoreErr)
-			}
+	if started {
+		if stopErr := stopTask(next.Id); stopErr != nil {
+			return fmt.Errorf("could not save task: %v, could not stop replacement: %w", err, stopErr)
 		}
-		return err
 	}
-	return db.UpdateTask(next)
+	if stopped {
+		if restoreErr := addTask(prev); restoreErr != nil {
+			return fmt.Errorf("could not edit task: %v, could not restore: %w", err, restoreErr)
+		}
+	}
+	return err
 }

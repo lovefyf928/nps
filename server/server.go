@@ -61,6 +61,7 @@ func DealBridgeTask() {
 			}
 		case s := <-Bridge.SecretChan:
 			logs.Trace("New secret connection, addr", s.Conn.Conn.RemoteAddr())
+			// P2P visitors also use the secret relay when direct transfer is unavailable.
 			if t := file.GetDb().GetTaskByMd5Password(s.Password); t != nil {
 				if t.Enabled() {
 					go proxy.NewBaseServer(Bridge, t).DealClient(s.Conn, t.Client, t.Target.TargetStr, nil, common.CONN_TCP, nil, t.Flow, t.Target.LocalProxy)

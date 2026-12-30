@@ -28,6 +28,7 @@ func NewJsonDb(runPath string) *JsonDb {
 
 type JsonDb struct {
 	Tasks                          sync.Map
+	taskMu                         sync.Mutex
 	Hosts                          sync.Map
 	hostMu                         sync.Mutex
 	routes                         atomic.Value // *hostIndex, published after a complete rebuild

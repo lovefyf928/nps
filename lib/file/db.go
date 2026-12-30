@@ -102,39 +102,110 @@ func (s *DbUtils) GetIdByVerifyKey(vKey string, addr string) (id int, err error)
 	return 0, errors.New("not found")
 }
 
-func (s *DbUtils) NewTask(t *Tunnel) (err error) {
-	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
+// Check quotas and shared secret/P2P names while holding taskMu, so a batch
+// of simultaneous registrations cannot all consume the last available slot.
+func (s *DbUtils) checkTask(t *Tunnel, prev *Tunnel) error {
+	secret := t.Mode == "secret" || t.Mode == "p2p"
+	if secret && strings.TrimSpace(t.Password) == "" {
+		return errors.New("a non-blank password is required for secret and P2P tasks")
+	}
+	var limit int
+	if t.Client != nil && (prev == nil || prev.Client == nil || prev.Client.Id != t.Client.Id) {
+		t.Client.RLock()
+		limit = t.Client.MaxTunnelNum
+		t.Client.RUnlock()
+	}
+	if !secret && limit == 0 {
+		return nil
+	}
+	count := 0
+	var err error
+	s.JsonDb.Tasks.Range(func(_, value any) bool {
 		v := value.(*Tunnel)
-		if (v.Mode == "secret" || v.Mode == "p2p") && v.Password == t.Password {
+		if v.Id == t.Id {
+			return true
+		}
+		if secret && (v.Mode == "secret" || v.Mode == "p2p") && v.Password == t.Password {
 			err = errors.New("secret mode keys must be unique")
 			return false
 		}
+		if limit != 0 && v.Client != nil && v.Client.Id == t.Client.Id {
+			count++
+			if count >= limit {
+				err = errors.New("the number of tunnels exceeds the limit")
+				return false
+			}
+		}
 		return true
 	})
-	if err != nil {
-		return
+	return err
+}
+
+func (s *DbUtils) NewTask(t *Tunnel) error {
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	if _, exists := db.Tasks.Load(t.Id); exists {
+		return errors.New("task id already in use")
+	}
+	if err := s.checkTask(t, nil); err != nil {
+		return err
 	}
 	t.Flow = new(Flow)
-	s.JsonDb.Tasks.Store(t.Id, t)
+	db.Tasks.Store(t.Id, t)
 	if !t.NoStore {
-		if err = s.JsonDb.StoreTasksToJsonFile(); err != nil {
-			s.JsonDb.Tasks.CompareAndDelete(t.Id, t)
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Delete(t.Id)
+			return err
 		}
 	}
-	return
+	return nil
 }
 
 func (s *DbUtils) UpdateTask(t *Tunnel) error {
-	s.JsonDb.Tasks.Store(t.Id, t)
+	return s.ReplaceTask(t, nil)
+}
+
+// ReplaceTask checks the proposed owner and credentials before changing the
+// listener. Only registration changes take taskMu, never forwarded traffic.
+// prepare must not call another task mutation method.
+func (s *DbUtils) ReplaceTask(t *Tunnel, prepare func() error) error {
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	previous, err := s.GetTask(t.Id)
+	if err != nil {
+		return err
+	}
+	if previous != t {
+		if err := s.checkTask(t, previous); err != nil {
+			return err
+		}
+		if prepare != nil {
+			if err := prepare(); err != nil {
+				return err
+			}
+		}
+		db.Tasks.Store(t.Id, t)
+	}
 	if !t.NoStore {
-		return s.JsonDb.StoreTasksToJsonFile()
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Store(t.Id, previous)
+			return err
+		}
 	}
 	return nil
 }
 
 func (s *DbUtils) DelTask(id int) error {
-	if v, ok := s.JsonDb.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
-		return s.JsonDb.StoreTasksToJsonFile()
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	if v, ok := db.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Store(id, v)
+			return err
+		}
 	}
 	return nil
 }
@@ -142,8 +213,9 @@ func (s *DbUtils) DelTask(id int) error {
 // md5 password
 func (s *DbUtils) GetTaskByMd5Password(p string) (t *Tunnel) {
 	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
-		if crypt.Md5(value.(*Tunnel).Password) == p {
-			t = value.(*Tunnel)
+		v := value.(*Tunnel)
+		if (v.Mode == "secret" || v.Mode == "p2p") && strings.TrimSpace(v.Password) != "" && crypt.Md5(v.Password) == p {
+			t = v
 			return false
 		}
 		return true
