@@ -35,3 +35,24 @@ func TestConcurrentSystemInfo(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPortAllowlist(t *testing.T) {
+	old := ports
+	defer func() { ports = old }()
+	for _, tc := range []struct {
+		spec string
+		port int
+		want bool
+	}{
+		{"", 8000, true}, {" ", 8000, true},
+		{"9001-9003, 10001", 9003, true}, {"9001-9003, 10001", 10001, true},
+		{"9001-9003", 9004, false}, {"1-65535", 65535, true},
+		{"2000-1000", 8000, false}, {"65536", 8000, false},
+		{"8000,bad", 8000, false}, {"1-65535,1", 8000, false},
+	} {
+		ports = portAllowlist(tc.spec)
+		if got := PortAllowed(tc.port, "tcp"); got != tc.want {
+			t.Errorf("spec %q, port %d: got %v", tc.spec, tc.port, got)
+		}
+	}
+}

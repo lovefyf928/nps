@@ -212,40 +212,36 @@ func InIntArr(arr []int, val int) bool {
 	return false
 }
 
-//format ports str to a int array
-func GetPorts(p string) []int {
-	var ps []int
-	arr := strings.Split(p, ",")
-	for _, v := range arr {
-		fw := strings.Split(v, "-")
-		if len(fw) == 2 {
-			if IsPort(fw[0]) && IsPort(fw[1]) {
-				start, _ := strconv.Atoi(fw[0])
-				end, _ := strconv.Atoi(fw[1])
-				for i := start; i <= end; i++ {
-					ps = append(ps, i)
-				}
-			} else {
-				continue
+// GetPorts expands a list or range without allocating more entries than the
+// TCP/UDP port space. Invalid lists must not result in partial registrations.
+func GetPorts(spec string) []int {
+	var ports []int
+	for item := range strings.SplitSeq(spec, ",") {
+		first, last, isRange := strings.Cut(strings.TrimSpace(item), "-")
+		start, err := strconv.Atoi(strings.TrimSpace(first))
+		if err != nil || start < 1 || start > 65535 {
+			return nil
+		}
+		end := start
+		if isRange {
+			end, err = strconv.Atoi(strings.TrimSpace(last))
+			if err != nil || end < start || end > 65535 {
+				return nil
 			}
-		} else if IsPort(v) {
-			p, _ := strconv.Atoi(v)
-			ps = append(ps, p)
+		}
+		if len(ports)+end-start+1 > 65535 {
+			return nil
+		}
+		for port := start; port <= end; port++ {
+			ports = append(ports, port)
 		}
 	}
-	return ps
+	return ports
 }
 
-//is the string a port
 func IsPort(p string) bool {
-	pi, err := strconv.Atoi(p)
-	if err != nil {
-		return false
-	}
-	if pi > 65536 || pi < 1 {
-		return false
-	}
-	return true
+	port, err := strconv.Atoi(p)
+	return err == nil && port >= 1 && port <= 65535
 }
 
 //if the s is just a port,return 127.0.0.1:s
