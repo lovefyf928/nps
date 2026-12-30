@@ -1,14 +1,14 @@
 package client
 
 import (
-	"ehang.io/nps-mux"
+	"context"
 	"errors"
 	"net"
 	"net/http"
-	"runtime"
-	"sync"
+	"sync/atomic"
 	"time"
 
+	"ehang.io/nps-mux"
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/config"
 	"ehang.io/nps/lib/conn"
@@ -19,50 +19,38 @@ import (
 	"github.com/xtaci/kcp-go"
 )
 
-var (
-	LocalServer   []*net.TCPListener
-	udpConn       net.Conn
-	muxSession    *nps_mux.Mux
-	fileServer    []*http.Server
-	p2pNetBridge  *p2pBridge
-	lock          sync.RWMutex
-	udpConnStatus bool
-)
-
+// One visitor owns one direct session. A late failure from an old session
+// must never invalidate a replacement or a different listener's session.
 type p2pBridge struct {
+	active atomic.Pointer[nps_mux.Mux]
 }
 
-func (p2pBridge *p2pBridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (target net.Conn, err error) {
-	for i := 0; muxSession == nil; i++ {
-		if i >= 20 {
-			err = errors.New("p2pBridge:too many times to get muxSession")
-			logs.Error(err)
-			return
-		}
-		runtime.Gosched() // waiting for another goroutine establish the mux connection
+var errNoPeer = errors.New("P2P session is not ready")
+
+func (b *p2pBridge) retire(m *nps_mux.Mux) {
+	if m != nil && b.active.CompareAndSwap(m, nil) {
+		_ = m.Close()
 	}
-	nowConn, err := muxSession.NewConn()
+}
+
+func (b *p2pBridge) SendLinkInfo(_ int, link *conn.Link, _ *file.Tunnel) (net.Conn, error) {
+	m := b.active.Load()
+	if m == nil || m.IsClosed() {
+		return nil, errNoPeer
+	}
+	stream, err := m.NewConn()
 	if err != nil {
-		udpConn = nil
+		b.retire(m)
 		return nil, err
 	}
-	if _, err := conn.NewConn(nowConn).SendInfo(link, ""); err != nil {
-		udpConnStatus = false
+	if _, err := conn.NewConn(stream).SendInfo(link, ""); err != nil {
+		_ = stream.Close()
 		return nil, err
 	}
-	return nowConn, nil
+	return stream, nil
 }
 
-func CloseLocalServer() {
-	for _, v := range LocalServer {
-		v.Close()
-	}
-	for _, v := range fileServer {
-		v.Close()
-	}
-}
-
-func startLocalFileServer(config *config.CommonConfig, t *file.Tunnel, vkey string) {
+func (g *localGroup) startLocalFileServer(config *config.CommonConfig, t *file.Tunnel, vkey string) {
 	remoteConn, err := NewConn(config.Tp, vkey, config.Server, common.WORK_FILE, config.ProxyUrl)
 	if err != nil {
 		logs.Error("Local connection server failed ", err.Error())
@@ -72,15 +60,29 @@ func startLocalFileServer(config *config.CommonConfig, t *file.Tunnel, vkey stri
 		Handler: http.StripPrefix(t.StripPre, http.FileServer(http.Dir(t.LocalPath))),
 	}
 	logs.Info("start local file system, local path %s, strip prefix %s ,remote port %s ", t.LocalPath, t.StripPre, t.Ports)
-	fileServer = append(fileServer, srv)
+	if !g.track(srv) {
+		remoteConn.Close()
+		return
+	}
 	listener := nps_mux.NewMux(remoteConn.Conn, common.CONN_TCP, config.DisconnectTime)
-	logs.Error(srv.Serve(listener))
+	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logs.Error(err)
+	}
 }
 
-func StartLocalServer(l *config.LocalServer, config *config.CommonConfig) error {
-	if l.Type != "secret" {
-		go handleUdpMonitor(config, l)
+func StartLocalServer(l *config.LocalServer, cfg *config.CommonConfig) error {
+	g := newLocalGroup()
+	defer g.close()
+	return g.startLocalServer(l, cfg)
+}
+
+func (g *localGroup) startLocalServer(l *config.LocalServer, config *config.CommonConfig) error {
+	if err := g.ctx.Err(); err != nil {
+		return err
 	}
+	peer := new(p2pBridge)
+	ctx, cancel := context.WithCancel(g.ctx)
+	defer cancel()
 	task := &file.Tunnel{
 		Port:     l.Port,
 		ServerIp: "0.0.0.0",
@@ -99,64 +101,91 @@ func StartLocalServer(l *config.LocalServer, config *config.CommonConfig) error 
 		Target: &file.Target{},
 	}
 	switch l.Type {
-	case "p2ps":
-		logs.Info("successful start-up of local socks5 monitoring, port", l.Port)
-		return proxy.NewSock5ModeServer(p2pNetBridge, task).Start()
-	case "p2pt":
-		logs.Info("successful start-up of local tcp trans monitoring, port", l.Port)
-		return proxy.NewTunnelModeServer(proxy.HandleTrans, p2pNetBridge, task).Start()
+	case "p2ps", "p2pt":
+		var service proxy.Service
+		if l.Type == "p2ps" {
+			service = proxy.NewSock5ModeServer(peer, task)
+		} else {
+			service = proxy.NewTunnelModeServer(proxy.HandleTrans, peer, task)
+		}
+		run, err := proxy.Prepare(service)
+		if err != nil {
+			return err
+		}
+		if !g.track(service) {
+			return context.Canceled
+		}
+		go peer.monitor(ctx, config, l)
+		return run()
 	case "p2p", "secret":
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero, Port: l.Port})
 		if err != nil {
 			logs.Error("local listener startup failed port %d, error %s", l.Port, err.Error())
 			return err
 		}
-		LocalServer = append(LocalServer, listener)
+		if !g.track(listener) {
+			return context.Canceled
+		}
+		if l.Type == "p2p" {
+			go peer.monitor(ctx, config, l)
+		}
 		logs.Info("successful start-up of local tcp monitoring, port", l.Port)
 		conn.Accept(listener, func(c net.Conn) {
 			logs.Trace("new %s connection", l.Type)
 			if l.Type == "secret" {
 				handleSecret(c, config, l)
 			} else if l.Type == "p2p" {
-				handleP2PVisitor(c, config, l)
+				peer.handleP2PVisitor(c, config, l)
 			}
 		})
 	}
 	return nil
 }
 
-func handleUdpMonitor(config *config.CommonConfig, l *config.LocalServer) {
-	ticker := time.NewTicker(time.Second * 1)
+func (b *p2pBridge) monitor(ctx context.Context, cfg *config.CommonConfig, l *config.LocalServer) {
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	defer func() { b.retire(b.active.Load()) }()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
-			if !udpConnStatus {
-				udpConn = nil
-				tmpConn, err := common.GetLocalUdpAddr()
-				if err != nil {
-					logs.Error(err)
-					return
-				}
-				for i := 0; i < 10; i++ {
-					logs.Notice("try to connect to the server", i+1)
-					newUdpConn(tmpConn.LocalAddr().String(), config, l)
-					if udpConn != nil {
-						udpConnStatus = true
-						break
-					}
-				}
+		}
+		if current := b.active.Load(); current != nil {
+			if !current.IsClosed() {
+				continue
 			}
+			b.retire(current)
+		}
+		tmp, err := common.GetLocalUdpAddr()
+		if err != nil {
+			logs.Error(err)
+			return
+		}
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			logs.Notice("try to connect to the server", i+1)
+			m, err := newUdpConn(ctx, tmp.LocalAddr().String(), cfg, l)
+			if err != nil {
+				if ctx.Err() == nil {
+					logs.Error(err)
+				}
+				continue
+			}
+			b.active.Store(m)
+			break
 		}
 	}
 }
 
 func handleSecret(localTcpConn net.Conn, config *config.CommonConfig, l *config.LocalServer) {
+	defer localTcpConn.Close()
 	remoteConn, err := NewConn(config.Tp, config.VKey, config.Server, common.WORK_SECRET, config.ProxyUrl)
 	if err != nil {
 		logs.Error("Local connection server failed ", err.Error())
 		return
 	}
+	defer remoteConn.Close()
 	if _, err := remoteConn.Write([]byte(crypt.Md5(l.Password))); err != nil {
 		logs.Error("Local connection server failed ", err.Error())
 		return
@@ -164,56 +193,48 @@ func handleSecret(localTcpConn net.Conn, config *config.CommonConfig, l *config.
 	conn.CopyWaitGroup(remoteConn.Conn, localTcpConn, false, false, nil, nil, false, nil)
 }
 
-func handleP2PVisitor(localTcpConn net.Conn, config *config.CommonConfig, l *config.LocalServer) {
-	if udpConn == nil {
-		logs.Notice("new conn, P2P can not penetrate successfully, traffic will be transferred through the server")
-		handleSecret(localTcpConn, config, l)
+func (b *p2pBridge) handleP2PVisitor(local net.Conn, cfg *config.CommonConfig, l *config.LocalServer) {
+	link := conn.NewLink(common.CONN_TCP, l.Target, false, cfg.Client.Cnf.Compress, local.LocalAddr().String(), false)
+	target, err := b.SendLinkInfo(0, link, nil)
+	if errors.Is(err, errNoPeer) {
+		logs.Notice("P2P unavailable, traffic will be transferred through the server")
+		handleSecret(local, cfg, l)
 		return
 	}
-	logs.Trace("start trying to connect with the server")
-	//TODO just support compress now because there is not tls file in client packages
-	link := conn.NewLink(common.CONN_TCP, l.Target, false, config.Client.Cnf.Compress, localTcpConn.LocalAddr().String(), false)
-	if target, err := p2pNetBridge.SendLinkInfo(0, link, nil); err != nil {
+	if err != nil {
 		logs.Error(err)
-		udpConnStatus = false
+		_ = local.Close()
 		return
-	} else {
-		conn.CopyWaitGroup(target, localTcpConn, false, config.Client.Cnf.Compress, nil, nil, false, nil)
 	}
+	conn.CopyWaitGroup(target, local, false, cfg.Client.Cnf.Compress, nil, nil, false, nil)
 }
 
-func newUdpConn(localAddr string, config *config.CommonConfig, l *config.LocalServer) {
-	lock.Lock()
-	defer lock.Unlock()
-	remoteConn, err := NewConn(config.Tp, config.VKey, config.Server, common.WORK_P2P, config.ProxyUrl)
+func newUdpConn(ctx context.Context, localAddr string, cfg *config.CommonConfig, l *config.LocalServer) (*nps_mux.Mux, error) {
+	remote, err := NewConn(cfg.Tp, cfg.VKey, cfg.Server, common.WORK_P2P, cfg.ProxyUrl)
 	if err != nil {
-		logs.Error("Local connection server failed ", err.Error())
-		return
+		return nil, err
 	}
-	if _, err := remoteConn.Write([]byte(crypt.Md5(l.Password))); err != nil {
-		logs.Error("Local connection server failed ", err.Error())
-		return
+	defer remote.Close()
+	stop := context.AfterFunc(ctx, func() { _ = remote.Close() })
+	defer stop()
+	_ = remote.SetDeadline(time.Now().Add(10 * time.Second))
+	password := crypt.Md5(l.Password)
+	if _, err := remote.Write([]byte(password)); err != nil {
+		return nil, err
 	}
-	var rAddr []byte
-	//读取服务端地址、密钥 继续做处理
-	if rAddr, err = remoteConn.GetShortLenContent(); err != nil {
-		logs.Error(err)
-		return
+	rAddr, err := remote.GetShortLenContent()
+	if err != nil {
+		return nil, err
 	}
-	var localConn net.PacketConn
-	var remoteAddress string
-	if remoteAddress, localConn, err = handleP2PUdp(localAddr, string(rAddr), crypt.Md5(l.Password), common.WORK_P2P_VISITOR); err != nil {
-		logs.Error(err)
-		return
+	remoteAddress, socket, err := handleP2PUdp(ctx, localAddr, string(rAddr), password, common.WORK_P2P_VISITOR)
+	if err != nil {
+		return nil, err
 	}
-	udpTunnel, err := kcp.NewConn(remoteAddress, nil, 150, 3, localConn)
-	if err != nil || udpTunnel == nil {
-		logs.Warn(err)
-		return
+	udpTunnel, err := kcp.NewConn(remoteAddress, nil, 150, 3, socket)
+	if err != nil {
+		_ = socket.Close()
+		return nil, err
 	}
-	logs.Trace("successful create a connection with server", remoteAddress)
 	conn.SetUdpSession(udpTunnel)
-	udpConn = udpTunnel
-	muxSession = nps_mux.NewMux(udpConn, "kcp", config.DisconnectTime)
-	p2pNetBridge = &p2pBridge{}
+	return nps_mux.NewMux(udpTunnel, "kcp", cfg.DisconnectTime), nil
 }

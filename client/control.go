@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -135,17 +136,18 @@ func StartFromFile(path string) {
 			}
 		}
 		// Do not start local listeners until all registrations have succeeded.
+		locals := newLocalGroup()
 		for _, task := range cnf.Tasks {
 			if task.Mode == "file" {
-				go startLocalFileServer(cfg, task, key)
+				go locals.startLocalFileServer(cfg, task, key)
 			}
 		}
 		for _, local := range cnf.LocalServer {
-			go StartLocalServer(local, cfg)
+			go locals.startLocalServer(local, cfg)
 		}
 		logs.Notice("Configuration applied. Use your configured credentials to sign in to the Web console.")
 		NewRPClient(cfg.Server, key, cfg.Tp, cfg.ProxyUrl, cnf, cfg.DisconnectTime).Start()
-		CloseLocalServer()
+		locals.close()
 	}
 }
 
@@ -324,11 +326,15 @@ func getRemoteAddressFromServer(rAddr string, localConn *net.UDPConn, md5Passwor
 	return nil
 }
 
-func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress string, c net.PacketConn, err error) {
+func handleP2PUdp(ctx context.Context, localAddr, rAddr, md5Password, role string) (remoteAddress string, c net.PacketConn, err error) {
 	localConn, err := newUdpConnByAddr(localAddr)
 	if err != nil {
 		return
 	}
+	defer localConn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = localConn.Close() })
+	defer stop()
+	_ = localConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	err = getRemoteAddressFromServer(rAddr, localConn, md5Password, role, 0)
 	if err != nil {
 		logs.Error(err)
@@ -369,6 +375,9 @@ func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress str
 	if remoteAddress, err = sendP2PTestMsg(localConn, remoteAddr1, remoteAddr2, remoteAddr3); err != nil {
 		return
 	}
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	c, err = newUdpConnByAddr(localAddr)
 	return
 }
@@ -376,8 +385,8 @@ func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress str
 func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr3 string) (string, error) {
 	logs.Trace(remoteAddr3, remoteAddr2, remoteAddr1)
 	defer localConn.Close()
-	isClose := false
-	defer func() { isClose = true }()
+	done := make(chan struct{})
+	defer close(done)
 	interval, err := getAddrInterval(remoteAddr1, remoteAddr2, remoteAddr3)
 	if err != nil {
 		return "", err
@@ -396,10 +405,9 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 		defer ticker.Stop()
 		for {
 			select {
+			case <-done:
+				return
 			case <-ticker.C:
-				if isClose {
-					return
-				}
 				if _, err := localConn.WriteTo([]byte(common.WORK_P2P_CONNECT), remoteUdpAddr); err != nil {
 					return
 				}
@@ -422,10 +430,9 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 					defer ticker.Stop()
 					for {
 						select {
+						case <-done:
+							return
 						case <-ticker.C:
-							if isClose {
-								return
-							}
 							if _, err := localConn.WriteTo([]byte(common.WORK_P2P_CONNECT), remoteUdpAddr); err != nil {
 								return
 							}
@@ -461,7 +468,7 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 			go func() {
 				for i := 20; i > 0; i-- {
 					logs.Trace("try send receive success packet to target %s", addr.String())
-					if _, err = localConn.WriteTo([]byte(common.WORK_P2P_SUCCESS), addr); err != nil {
+					if _, writeErr := localConn.WriteTo([]byte(common.WORK_P2P_SUCCESS), addr); writeErr != nil {
 						return
 					}
 					time.Sleep(time.Second)
