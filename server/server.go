@@ -197,7 +197,7 @@ func AddTask(t *file.Tunnel) error {
 		RunList.Store(t.Id, svr)
 		go func() {
 			if err := svr.Start(); err != nil {
-				logs.Error("clientId %d taskId %d start error %s", t.Client.Id, t.Id, err)
+				logs.Error("taskId %d start error %s", t.Id, err)
 				//delete(RunList, t.Id)
 				RunList.Delete(t.Id)
 				return

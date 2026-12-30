@@ -327,51 +327,62 @@ func (s *Bridge) register(c *conn.Conn) {
 	}
 }
 
+// CheckHTTPAccess applies the same client and address checks on a cache hit
+// as a new link, without opening an otherwise unused tunnel.
+func (s *Bridge) CheckHTTPAccess(clientID int, addr string) error {
+	_, err := s.tunnelFor(clientID, addr, false)
+	return err
+}
+
+func (s *Bridge) tunnelFor(clientID int, addr string, fileMode bool) (*nps_mux.Mux, error) {
+	v, ok := s.Client.Load(clientID)
+	if !ok {
+		return nil, fmt.Errorf("the client %d is not connect", clientID)
+	}
+	if s.ipVerify {
+		ip := common.GetIpByAddr(addr)
+		if value, ok := s.Register.Load(ip); !ok {
+			return nil, fmt.Errorf("The ip %s is not in the validation list", ip)
+		} else if !value.(time.Time).After(time.Now()) {
+			return nil, fmt.Errorf("The validity of the ip %s has expired", ip)
+		}
+	}
+	client := v.(*Client)
+	client.mu.RLock()
+	tunnel := client.tunnel
+	if fileMode {
+		tunnel = client.file
+	}
+	client.mu.RUnlock()
+	if tunnel == nil {
+		return nil, errors.New("the client connect error")
+	}
+	return tunnel, nil
+}
+
 func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (target net.Conn, err error) {
 	//if the proxy type is local
 	if link.LocalProxy {
 		target, err = net.Dial("tcp", link.Host)
 		return
 	}
-	if v, ok := s.Client.Load(clientId); ok {
-		//If ip is restricted to do ip verification
-		if s.ipVerify {
-			ip := common.GetIpByAddr(link.RemoteAddr)
-			if v, ok := s.Register.Load(ip); !ok {
-				return nil, errors.New(fmt.Sprintf("The ip %s is not in the validation list", ip))
-			} else {
-				if !v.(time.Time).After(time.Now()) {
-					return nil, errors.New(fmt.Sprintf("The validity of the ip %s has expired", ip))
-				}
-			}
-		}
-		client := v.(*Client)
-		client.mu.RLock()
-		tunnel := client.tunnel
-		if t != nil && t.Mode == "file" {
-			tunnel = client.file
-		}
-		client.mu.RUnlock()
-		if tunnel == nil {
-			err = errors.New("the client connect error")
-			return
-		}
-		if target, err = tunnel.NewConn(); err != nil {
-			return
-		}
-		if t != nil && t.Mode == "file" {
-			//TODO if t.mode is file ,not use crypt or compress
-			link.Crypt = false
-			link.Compress = false
-			return
-		}
-		if _, err = conn.NewConn(target).SendInfo(link, ""); err != nil {
-			target.Close()
-			logs.Info("new connect error ,the target %s refuse to connect", link.Host)
-			return
-		}
-	} else {
-		err = errors.New(fmt.Sprintf("the client %d is not connect", clientId))
+	tunnel, err := s.tunnelFor(clientId, link.RemoteAddr, t != nil && t.Mode == "file")
+	if err != nil {
+		return nil, err
+	}
+	if target, err = tunnel.NewConn(); err != nil {
+		return
+	}
+	if t != nil && t.Mode == "file" {
+		//TODO if t.mode is file ,not use crypt or compress
+		link.Crypt = false
+		link.Compress = false
+		return
+	}
+	if _, err = conn.NewConn(target).SendInfo(link, ""); err != nil {
+		target.Close()
+		logs.Info("new connect error ,the target %s refuse to connect", link.Host)
+		return
 	}
 	return
 }
