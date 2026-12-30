@@ -6,28 +6,35 @@ import (
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/version"
 	"github.com/astaxie/beego/logs"
+	"sync"
 )
 
 var cl *client.TRPClient
+var clMu sync.Mutex
 
 //export StartClientByVerifyKey
 func StartClientByVerifyKey(serverAddr, verifyKey, connType, proxyUrl *C.char) int {
 	_ = logs.SetLogger("store")
+	clMu.Lock()
 	if cl != nil {
 		cl.Close()
 	}
 	cl = client.NewRPClient(C.GoString(serverAddr), C.GoString(verifyKey), C.GoString(connType), C.GoString(proxyUrl), nil, 60)
-	cl.Start()
+	current := cl
+	clMu.Unlock()
+	current.Start()
 	return 1
 }
 
 //export GetClientStatus
 func GetClientStatus() int {
-	return client.NowStatus
+	return client.CurrentStatus()
 }
 
 //export CloseClient
 func CloseClient() {
+	clMu.Lock()
+	defer clMu.Unlock()
 	if cl != nil {
 		cl.Close()
 	}

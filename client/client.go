@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"ehang.io/nps-mux"
 	"net"
 	"strconv"
@@ -25,7 +26,9 @@ type TRPClient struct {
 	p2pAddr        map[string]string
 	tunnel         *nps_mux.Mux
 	signal         *conn.Conn
-	ticker         *time.Ticker
+	mu             sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelFunc
 	cnf            *config.Config
 	disconnectTime int
 	once           sync.Once
@@ -33,7 +36,9 @@ type TRPClient struct {
 
 //new client
 func NewRPClient(svraddr string, vKey string, bridgeConnType string, proxyUrl string, cnf *config.Config, disconnectTime int) *TRPClient {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TRPClient{
+		ctx: ctx, cancel: cancel,
 		svrAddr:        svraddr,
 		p2pAddr:        make(map[string]string, 0),
 		vKey:           vKey,
@@ -45,40 +50,67 @@ func NewRPClient(svraddr string, vKey string, bridgeConnType string, proxyUrl st
 	}
 }
 
-var NowStatus int
-var CloseClient bool
+// Retain the SDK status values for existing callers. A client uses its own
+// cancellation context, so closing one client cannot stop another's retries.
+var (
+	statusMu    sync.Mutex
+	NowStatus   int
+	CloseClient bool
+)
 
-//start
+func setStatus(status int, closed bool) {
+	statusMu.Lock()
+	NowStatus, CloseClient = status, closed
+	statusMu.Unlock()
+}
+
+func CurrentStatus() int {
+	statusMu.Lock()
+	defer statusMu.Unlock()
+	return NowStatus
+}
+
 func (s *TRPClient) Start() {
-	CloseClient = false
-retry:
-	if CloseClient {
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
 		return
 	}
-	NowStatus = 0
-	c, err := NewConn(s.bridgeConnType, s.vKey, s.svrAddr, common.WORK_MAIN, s.proxyUrl)
-	if err != nil {
-		logs.Error("The connection server failed and will be reconnected in five seconds, error", err.Error())
-		time.Sleep(time.Second * 5)
-		goto retry
+	setStatus(0, false)
+	s.mu.Unlock()
+	var c *conn.Conn
+	for {
+		var err error
+		c, err = NewConn(s.bridgeConnType, s.vKey, s.svrAddr, common.WORK_MAIN, s.proxyUrl)
+		if err == nil && c != nil {
+			break
+		}
+		logs.Error("The connection server failed and will be reconnected in five seconds, error", err)
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
-	if c == nil {
-		logs.Error("Error data from server, and will be reconnected in five seconds")
-		time.Sleep(time.Second * 5)
-		goto retry
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		c.Close()
+		return
 	}
-	logs.Info("Successful connection with server %s", s.svrAddr)
-	//monitor the connection
-	go s.ping()
 	s.signal = c
-	//start a channel connection
+	setStatus(1, false)
+	s.mu.Unlock()
+	defer s.Close()
+	logs.Info("Successful connection with server %s", s.svrAddr)
 	go s.newChan()
-	//start health check if the it's open
-	if s.cnf != nil && len(s.cnf.Healths) > 0 {
-		go heathCheck(s.cnf.Healths, s.signal)
+	if s.cnf != nil {
+		for _, h := range s.cnf.Healths {
+			if h.HealthMaxFail > 0 && h.HealthCheckTimeout > 0 && h.HealthCheckInterval > 0 {
+				go watchHealth(s.ctx, h, c)
+			}
+		}
 	}
-	NowStatus = 1
-	//msg connection, eg udp
 	s.handleMain()
 }
 
@@ -113,7 +145,6 @@ func (s *TRPClient) handleMain() {
 			}
 		}
 	}
-	s.Close()
 }
 
 func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
@@ -151,17 +182,25 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 
 //pmux tunnel
 func (s *TRPClient) newChan() {
+	defer s.Close()
 	tunnel, err := NewConn(s.bridgeConnType, s.vKey, s.svrAddr, common.WORK_CHAN, s.proxyUrl)
 	if err != nil {
 		logs.Error("connect to ", s.svrAddr, "error:", err)
 		return
 	}
-	s.tunnel = nps_mux.NewMux(tunnel.Conn, s.bridgeConnType, s.disconnectTime)
+	mux := nps_mux.NewMux(tunnel.Conn, s.bridgeConnType, s.disconnectTime)
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		mux.Close()
+		return
+	}
+	s.tunnel = mux
+	s.mu.Unlock()
 	for {
-		src, err := s.tunnel.Accept()
+		src, err := mux.Accept()
 		if err != nil {
 			logs.Warn(err)
-			s.Close()
 			break
 		}
 		go s.handleChan(src)
@@ -256,35 +295,19 @@ func (s *TRPClient) handleUdp(serverConn net.Conn) {
 	}
 }
 
-// Whether the monitor channel is closed
-func (s *TRPClient) ping() {
-	s.ticker = time.NewTicker(time.Second * 5)
-loop:
-	for {
-		select {
-		case <-s.ticker.C:
-			if s.tunnel != nil && s.tunnel.IsClosed() {
-				s.Close()
-				break loop
-			}
-		}
-	}
-}
-
+// Closing the mux wakes Accept immediately. No polling goroutine is needed.
 func (s *TRPClient) Close() {
-	s.once.Do(s.closing)
-}
-
-func (s *TRPClient) closing() {
-	CloseClient = true
-	NowStatus = 0
-	if s.tunnel != nil {
-		_ = s.tunnel.Close()
-	}
-	if s.signal != nil {
-		_ = s.signal.Close()
-	}
-	if s.ticker != nil {
-		s.ticker.Stop()
-	}
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.cancel()
+		setStatus(0, true)
+		tunnel, signal := s.tunnel, s.signal
+		s.mu.Unlock()
+		if tunnel != nil {
+			tunnel.Close()
+		}
+		if signal != nil {
+			signal.Close()
+		}
+	})
 }

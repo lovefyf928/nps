@@ -1,7 +1,7 @@
 package client
 
 import (
-	"container/heap"
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -9,97 +9,61 @@ import (
 
 	"ehang.io/nps/lib/conn"
 	"ehang.io/nps/lib/file"
-	"ehang.io/nps/lib/sheap"
-	"github.com/astaxie/beego/logs"
-	"github.com/pkg/errors"
 )
 
-var isStart bool
-var serverConn *conn.Conn
-
-func heathCheck(healths []*file.Health, c *conn.Conn) bool {
-	serverConn = c
-	if isStart {
-		for _, v := range healths {
-			v.HealthMap = make(map[string]int)
+// Each configured check belongs to its connection. Do not overlap checks
+// that take longer than one interval, or keep a previous client's signal.
+func watchHealth(ctx context.Context, h *file.Health, signal *conn.Conn) {
+	ticker := time.NewTicker(time.Duration(h.HealthCheckInterval) * time.Second)
+	defer ticker.Stop()
+	targets := strings.Split(h.HealthCheckTarget, ",")
+	failures := make(map[string]int)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
+		for _, addr := range targets {
+			online := checkTarget(ctx, h, addr)
+			if ctx.Err() != nil {
+				return
+			}
+			if online {
+				if failures[addr] >= h.HealthMaxFail {
+					signal.SendHealthInfo(addr, "1")
+				}
+				failures[addr] = 0
+			} else {
+				failures[addr]++
+				if failures[addr]%h.HealthMaxFail == 0 {
+					signal.SendHealthInfo(addr, "0")
+				}
+			}
+		}
+	}
+}
+
+func checkTarget(ctx context.Context, h *file.Health, addr string) bool {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(h.HealthCheckTimeout)*time.Second)
+	defer cancel()
+	if h.HealthCheckType == "tcp" {
+		var dialer net.Dialer
+		c, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return false
+		}
+		c.Close()
 		return true
 	}
-	isStart = true
-	h := &sheap.IntHeap{}
-	for _, v := range healths {
-		if v.HealthMaxFail > 0 && v.HealthCheckTimeout > 0 && v.HealthCheckInterval > 0 {
-			v.HealthNextTime = time.Now().Add(time.Duration(v.HealthCheckInterval) * time.Second)
-			heap.Push(h, v.HealthNextTime.Unix())
-			v.HealthMap = make(map[string]int)
-		}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+h.HttpHealthUrl, nil)
+	if err != nil {
+		return false
 	}
-	go session(healths, h)
-	return true
-}
-
-func session(healths []*file.Health, h *sheap.IntHeap) {
-	for {
-		if h.Len() == 0 {
-			logs.Error("health check error")
-			break
-		}
-		rs := heap.Pop(h).(int64) - time.Now().Unix()
-		if rs <= 0 {
-			continue
-		}
-		timer := time.NewTimer(time.Duration(rs) * time.Second)
-		select {
-		case <-timer.C:
-			for _, v := range healths {
-				if v.HealthNextTime.Before(time.Now()) {
-					v.HealthNextTime = time.Now().Add(time.Duration(v.HealthCheckInterval) * time.Second)
-					//check
-					go check(v)
-					//reset time
-					heap.Push(h, v.HealthNextTime.Unix())
-				}
-			}
-		}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
 	}
-}
-
-// work when just one port and many target
-func check(t *file.Health) {
-	arr := strings.Split(t.HealthCheckTarget, ",")
-	var err error
-	var rs *http.Response
-	for _, v := range arr {
-		if t.HealthCheckType == "tcp" {
-			var c net.Conn
-			c, err = net.DialTimeout("tcp", v, time.Duration(t.HealthCheckTimeout)*time.Second)
-			if err == nil {
-				c.Close()
-			}
-		} else {
-			client := &http.Client{}
-			client.Timeout = time.Duration(t.HealthCheckTimeout) * time.Second
-			rs, err = client.Get("http://" + v + t.HttpHealthUrl)
-			if err == nil {
-				rs.Body.Close()
-				if rs.StatusCode != http.StatusOK {
-					err = errors.New("status code is not match")
-				}
-			}
-		}
-		t.Lock()
-		if err != nil {
-			t.HealthMap[v] += 1
-		} else if t.HealthMap[v] >= t.HealthMaxFail {
-			//send recovery add
-			serverConn.SendHealthInfo(v, "1")
-			t.HealthMap[v] = 0
-		}
-
-		if t.HealthMap[v] > 0 && t.HealthMap[v]%t.HealthMaxFail == 0 {
-			//send fail remove
-			serverConn.SendHealthInfo(v, "0")
-		}
-		t.Unlock()
-	}
+	res.Body.Close()
+	return res.StatusCode == http.StatusOK
 }
