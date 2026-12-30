@@ -43,6 +43,9 @@ func (s *UdpModeServer) Start() error {
 }
 
 func (s *UdpModeServer) serve(l *net.UDPConn) error {
+	// A burst from many peers shares this one socket. Request more room
+	// for packets waiting for the read loop, subject to the OS limit.
+	_ = l.SetReadBuffer(1 << 20)
 	s.Lock()
 	if s.closed {
 		s.Unlock()
