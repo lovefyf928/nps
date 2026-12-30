@@ -57,3 +57,65 @@ func TestDuplicateTaskErrorOmitsKey(t *testing.T) {
 		t.Fatal("expected a duplicate key error with no credentials")
 	}
 }
+
+func TestEditClientPreservesIdentityAndCounters(t *testing.T) {
+	db := newDiskDB(t)
+	c := NewClient("original", false, false)
+	c.MaxConn, c.WebUserName = 3, "original"
+	if err := db.NewClient(c); err != nil {
+		t.Fatal(err)
+	}
+	c.Flow.Add(20, 30)
+	limiter := c.Rate
+	next := NewClient("edited", false, false)
+	next.WebUserName, next.WebPassword = "edited", "fixture"
+	next.MaxConn, next.RateLimit = 9, 10
+	if err := db.EditClient(c.Id, next, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if c.VerifyKey != "original" || c.WebUserName != "original" || c.MaxConn != 3 || c.RateLimit != 0 || c.WebPassword != "fixture" {
+		t.Fatal("ordinary client settings changed administrator fields")
+	}
+	if err := db.EditClient(c.Id, next, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if c.VerifyKey != "edited" || c.WebUserName != "edited" || c.MaxConn != 9 || c.RateLimit != 10 || c.Rate != limiter || c.Flow.Snapshot().InletFlow != 20 {
+		t.Fatal("edit did not preserve counters and the live limiter")
+	}
+	next.VerifyKey = " "
+	if err := db.EditClient(c.Id, next, true, true); err == nil || c.VerifyKey != "edited" {
+		t.Fatal("blank key edit should be rejected")
+	}
+	if err := db.SetClientStatus(c.Id, false); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewJsonDb(db.JsonDb.RunPath)
+	restored.LoadClientFromJsonFile()
+	if got, err := restored.GetClient(c.Id); err != nil || got.Status || got.VerifyKey != "edited" {
+		t.Fatal("client state was not retained across restart")
+	}
+}
+
+func TestConcurrentClientCreateAndEdit(t *testing.T) {
+	db := &DbUtils{JsonDb: NewJsonDb(t.TempDir())}
+	c := NewClient("first", true, false)
+	if err := db.NewClient(c); err != nil {
+		t.Fatal(err)
+	}
+	next := NewClient("second", true, false)
+	next.WebUserName = "second"
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var edit, add error
+	go func() { defer wg.Done(); edit = db.EditClient(c.Id, next, true, false) }()
+	go func() {
+		defer wg.Done()
+		newcomer := NewClient("second", true, false)
+		newcomer.WebUserName = "second"
+		add = db.NewClient(newcomer)
+	}()
+	wg.Wait()
+	if (edit == nil) == (add == nil) {
+		t.Fatal("expected exactly one client to reserve the requested credentials")
+	}
+}

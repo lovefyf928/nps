@@ -361,6 +361,75 @@ func (s *DbUtils) VerifyUserName(username string, id int) (res bool) {
 	return res
 }
 
+// EditClient checks changes against the same registry lock used by NewClient.
+// The input only contains submitted settings. Live counters and the limiter
+// must stay attached to the existing client.
+func (s *DbUtils) EditClient(id int, next *Client, admin, allowRename bool) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	current, err := s.GetClient(id)
+	if err != nil {
+		return err
+	}
+	if next == nil || next.Cnf == nil || (admin && next.Flow == nil) {
+		return errors.New("incomplete client settings")
+	}
+	if (admin || allowRename) && next.WebUserName != "" && !s.VerifyUserName(next.WebUserName, id) {
+		return errors.New("web login username duplicate, please reset")
+	}
+	if admin {
+		if strings.TrimSpace(next.VerifyKey) == "" {
+			return errors.New("client key must not be blank")
+		}
+		if !s.VerifyVkey(next.VerifyKey, id) {
+			return errors.New("Vkey duplicate, please reset")
+		}
+	}
+	current.Lock()
+	if admin {
+		if err := current.SetRateLimit(next.RateLimit); err != nil {
+			current.Unlock()
+			return err
+		}
+		current.VerifyKey = next.VerifyKey
+		current.Flow.SetLimit(next.Flow.FlowLimit)
+		current.MaxConn = next.MaxConn
+		current.MaxTunnelNum = next.MaxTunnelNum
+	}
+	current.Remark = next.Remark
+	*current.Cnf = *next.Cnf
+	if admin || allowRename {
+		current.WebUserName = next.WebUserName
+	}
+	current.WebPassword = next.WebPassword
+	current.ConfigConnAllow = next.ConfigConnAllow
+	current.Unlock()
+	if !current.NoStore {
+		return s.JsonDb.StoreClientsToJsonFile()
+	}
+	return nil
+}
+
+func (s *DbUtils) SetClientStatus(id int, enabled bool) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	client, err := s.GetClient(id)
+	if err != nil {
+		return err
+	}
+	client.Lock()
+	if enabled && strings.TrimSpace(client.VerifyKey) == "" {
+		client.Unlock()
+		return errors.New("client key must not be blank")
+	}
+	client.Status = enabled
+	client.Unlock()
+	if !client.NoStore {
+		return s.JsonDb.StoreClientsToJsonFile()
+	}
+	return nil
+}
+
 func (s *DbUtils) UpdateClient(t *Client) error {
 	if err := t.SetRateLimit(t.RateLimit); err != nil {
 		return err
