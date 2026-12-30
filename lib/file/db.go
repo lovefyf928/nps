@@ -117,7 +117,9 @@ func (s *DbUtils) NewTask(t *Tunnel) (err error) {
 	t.Flow = new(Flow)
 	s.JsonDb.Tasks.Store(t.Id, t)
 	if !t.NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+		if err = s.JsonDb.StoreTasksToJsonFile(); err != nil {
+			s.JsonDb.Tasks.CompareAndDelete(t.Id, t)
+		}
 	}
 	return
 }
@@ -125,14 +127,14 @@ func (s *DbUtils) NewTask(t *Tunnel) (err error) {
 func (s *DbUtils) UpdateTask(t *Tunnel) error {
 	s.JsonDb.Tasks.Store(t.Id, t)
 	if !t.NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+		return s.JsonDb.StoreTasksToJsonFile()
 	}
 	return nil
 }
 
 func (s *DbUtils) DelTask(id int) error {
 	if v, ok := s.JsonDb.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+		return s.JsonDb.StoreTasksToJsonFile()
 	}
 	return nil
 }
@@ -167,7 +169,7 @@ func (s *DbUtils) DelHost(id int) error {
 	}
 	db.hostMu.Unlock()
 	if ok && !v.(*Host).NoStore {
-		db.StoreHostToJsonFile()
+		return db.StoreHostToJsonFile()
 	}
 	return nil
 }
@@ -216,12 +218,20 @@ func (s *DbUtils) saveHost(t *Host, update bool) error {
 	} else {
 		t.Flow = new(Flow)
 	}
+	defer db.hostMu.Unlock()
+	// Existing routes can continue serving until the replacement is saved.
 	db.Hosts.Store(t.Id, t)
-	db.routes.Store((*hostIndex)(nil))
-	db.hostMu.Unlock()
 	if !t.NoStore {
-		db.StoreHostToJsonFile()
+		if err := db.StoreHostToJsonFile(); err != nil {
+			if update {
+				db.Hosts.Store(t.Id, old)
+			} else {
+				db.Hosts.Delete(t.Id)
+			}
+			return err
+		}
 	}
+	db.routes.Store((*hostIndex)(nil))
 	return nil
 }
 
@@ -249,13 +259,18 @@ func (s *DbUtils) GetHost(start, length int, id int, search string) ([]*Host, in
 }
 
 func (s *DbUtils) DelClient(id int) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
 	if v, ok := s.JsonDb.Clients.LoadAndDelete(id); ok {
 		c := v.(*Client)
+		if !c.NoStore {
+			if err := s.JsonDb.StoreClientsToJsonFile(); err != nil {
+				s.JsonDb.Clients.Store(id, c)
+				return err
+			}
+		}
 		if c.Rate != nil {
 			c.Rate.Stop()
-		}
-		if !c.NoStore {
-			s.JsonDb.StoreClientsToJsonFile()
 		}
 	}
 	return nil
@@ -307,7 +322,11 @@ func (s *DbUtils) NewClient(c *Client) error {
 	}
 	s.JsonDb.Clients.Store(c.Id, c)
 	if !c.NoStore {
-		s.JsonDb.StoreClientsToJsonFile()
+		if err := s.JsonDb.StoreClientsToJsonFile(); err != nil {
+			s.JsonDb.Clients.CompareAndDelete(c.Id, c)
+			c.Rate.Stop()
+			return err
+		}
 	}
 	return nil
 }

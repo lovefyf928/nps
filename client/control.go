@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"math"
 	"math/rand"
@@ -41,14 +41,27 @@ func GetTaskStatus(path string) {
 	if _, err := c.Write([]byte(common.WORK_STATUS)); err != nil {
 		log.Fatalln(err)
 	}
-	//read now vKey and write to server
-	if f, err := common.ReadAllFromFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt")); err != nil {
-		log.Fatalln(err)
-	} else if _, err := c.Write([]byte(crypt.Md5(string(f)))); err != nil {
+	var isPub bool
+	if err := binary.Read(c, binary.LittleEndian, &isPub); err != nil {
 		log.Fatalln(err)
 	}
-	var isPub bool
-	binary.Read(c, binary.LittleEndian, &isPub)
+	key := cnf.CommonConfig.VKey
+	if isPub {
+		// Only shared-key registration issues a temporary client key.
+		f, err := os.Open(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"))
+		if err != nil {
+			log.Fatalln(err)
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 17))
+		_ = f.Close()
+		if err != nil || len(b) != 16 {
+			log.Fatalln("Invalid temporary client key file")
+		}
+		key = string(b)
+	}
+	if _, err := c.Write([]byte(crypt.Md5(key))); err != nil {
+		log.Fatalln(err)
+	}
 	if l, err := c.GetLen(); err != nil {
 		log.Fatalln(err)
 	} else if b, err := c.GetShortContent(l); err != nil {
@@ -133,8 +146,13 @@ re:
 			goto re
 		}
 		vkey = string(b)
+		if err := common.WritePrivateFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), func(w io.Writer) error {
+			_, err := io.WriteString(w, vkey)
+			return err
+		}); err != nil {
+			logs.Warn("Could not cache the temporary client key. The status command may be unavailable.")
+		}
 	}
-	ioutil.WriteFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), []byte(vkey), 0600)
 
 	//send hosts to server
 	for _, v := range cnf.Hosts {
@@ -252,7 +270,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 	return c, nil
 }
 
-//http proxy connection
+// http proxy connection
 func NewHttpProxyConn(url *url.URL, remoteAddr string) (net.Conn, error) {
 	req, err := http.NewRequest("CONNECT", "http://"+remoteAddr, nil)
 	if err != nil {
@@ -279,7 +297,7 @@ func NewHttpProxyConn(url *url.URL, remoteAddr string) (net.Conn, error) {
 	return proxyConn, nil
 }
 
-//get a basic auth string
+// get a basic auth string
 func basicAuth(username, password string) string {
 	auth := username + ":" + password
 	return base64.StdEncoding.EncodeToString([]byte(auth))
