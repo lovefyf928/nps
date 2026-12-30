@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"ehang.io/nps/lib/common"
-	"ehang.io/nps/lib/rate"
 )
 
 func NewJsonDb(runPath string) *JsonDb {
@@ -60,12 +59,11 @@ func (s *JsonDb) LoadClientFromJsonFile() {
 		if json.Unmarshal([]byte(v), &post) != nil {
 			return
 		}
-		if post.RateLimit > 0 {
-			post.Rate = rate.NewRate(int64(post.RateLimit * 1024))
-		} else {
-			post.Rate = rate.NewRate(int64(2 << 23))
+		post.Rate = nil // never reuse a serialized speed sample as a limiter
+		if err := post.SetRateLimit(post.RateLimit); err != nil {
+			logs.Error("client %d: %v", post.Id, err)
+			post.Status = false
 		}
-		post.Rate.Start()
 		post.NowConn = 0
 		s.Clients.Store(post.Id, post)
 		if post.Id > int(s.ClientIncreaseId) {

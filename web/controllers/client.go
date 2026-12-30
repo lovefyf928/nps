@@ -3,7 +3,6 @@ package controllers
 import (
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/file"
-	"ehang.io/nps/lib/rate"
 	"ehang.io/nps/server"
 	"github.com/astaxie/beego"
 )
@@ -116,9 +115,11 @@ func (s *ClientController) Edit() {
 					s.AjaxErr("Vkey duplicate, please reset")
 					return
 				}
+				if err := c.SetRateLimit(s.GetIntNoErr("rate_limit")); err != nil {
+					s.AjaxErr(err.Error())
+				}
 				c.VerifyKey = s.getEscapeString("vkey")
 				c.Flow.FlowLimit = int64(s.GetIntNoErr("flow_limit"))
-				c.RateLimit = s.GetIntNoErr("rate_limit")
 				c.MaxConn = s.GetIntNoErr("max_conn")
 				c.MaxTunnelNum = s.GetIntNoErr("max_tunnel")
 			}
@@ -133,16 +134,6 @@ func (s *ClientController) Edit() {
 			}
 			c.WebPassword = s.getEscapeString("web_password")
 			c.ConfigConnAllow = s.GetBoolNoErr("config_conn_allow")
-			if c.Rate != nil {
-				c.Rate.Stop()
-			}
-			if c.RateLimit > 0 {
-				c.Rate = rate.NewRate(int64(c.RateLimit * 1024))
-				c.Rate.Start()
-			} else {
-				c.Rate = rate.NewRate(int64(2 << 23))
-				c.Rate.Start()
-			}
 			file.GetDb().JsonDb.StoreClientsToJsonFile()
 		}
 		s.AjaxOk("save success")

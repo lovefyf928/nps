@@ -10,7 +10,6 @@ import (
 
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/crypt"
-	"ehang.io/nps/lib/rate"
 )
 
 type DbUtils struct {
@@ -198,7 +197,9 @@ func (s *DbUtils) GetHost(start, length int, id int, search string) ([]*Host, in
 }
 
 func (s *DbUtils) DelClient(id int) error {
-	s.JsonDb.Clients.Delete(id)
+	if v, ok := s.JsonDb.Clients.LoadAndDelete(id); ok && v.(*Client).Rate != nil {
+		v.(*Client).Rate.Stop()
+	}
 	s.JsonDb.StoreClientsToJsonFile()
 	return nil
 }
@@ -213,17 +214,15 @@ reset:
 		isNotSet = true
 		c.VerifyKey = crypt.GetRandomString(16)
 	}
-	if c.RateLimit == 0 {
-		c.Rate = rate.NewRate(int64(2 << 23))
-	} else if c.Rate == nil {
-		c.Rate = rate.NewRate(int64(c.RateLimit * 1024))
-	}
-	c.Rate.Start()
 	if !s.VerifyVkey(c.VerifyKey, c.Id) {
 		if isNotSet {
 			goto reset
 		}
 		return errors.New("Vkey duplicate, please reset")
+	}
+	c.Rate = nil
+	if err := c.SetRateLimit(c.RateLimit); err != nil {
+		return err
 	}
 	if c.Id == 0 {
 		c.Id = int(s.JsonDb.GetClientId())
@@ -263,11 +262,10 @@ func (s *DbUtils) VerifyUserName(username string, id int) (res bool) {
 }
 
 func (s *DbUtils) UpdateClient(t *Client) error {
-	s.JsonDb.Clients.Store(t.Id, t)
-	if t.RateLimit == 0 {
-		t.Rate = rate.NewRate(int64(2 << 23))
-		t.Rate.Start()
+	if err := t.SetRateLimit(t.RateLimit); err != nil {
+		return err
 	}
+	s.JsonDb.Clients.Store(t.Id, t)
 	return nil
 }
 

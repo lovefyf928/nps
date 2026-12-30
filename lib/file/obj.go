@@ -1,6 +1,7 @@
 package file
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,22 @@ func NewClient(vKey string, noStore bool, noDisplay bool) *Client {
 		RWMutex:   sync.RWMutex{},
 		NoDisplay: noDisplay,
 	}
+}
+
+// SetRateLimit converts the configured KiB/s once and keeps the same limiter
+// for active connections when the client is edited.
+func (s *Client) SetRateLimit(kib int) error {
+	if kib < 0 || int64(kib) > math.MaxInt64/1024 {
+		return errors.New("invalid rate limit")
+	}
+	s.RateLimit = kib
+	if s.Rate == nil {
+		s.Rate = rate.NewRate(int64(kib) * 1024)
+		s.Rate.Start()
+	} else {
+		s.Rate.SetLimit(int64(kib) * 1024)
+	}
+	return nil
 }
 
 func (s *Client) CutConn() {
