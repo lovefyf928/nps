@@ -222,7 +222,9 @@ func (s *TRPClient) handleChan(src net.Conn) {
 		lk.ConnType = common.CONN_TCP
 	}
 	if lk.ConnType == "udp5" {
-		logs.Trace("new %s connection with the goal of %s, remote address:%s", lk.ConnType, lk.Host, lk.RemoteAddr)
+		if common.TraceEnabled() {
+			logs.Trace("new %s connection with the goal of %s, remote address:%s", lk.ConnType, lk.Host, lk.RemoteAddr)
+		}
 		s.handleUdp(src)
 		return
 	}
@@ -231,7 +233,9 @@ func (s *TRPClient) handleChan(src net.Conn) {
 		logs.Warn("connect to %s error %s", lk.Host, err.Error())
 		src.Close()
 	} else {
-		logs.Trace("new %s connection with the goal of %s, remote address:%s", lk.ConnType, lk.Host, lk.RemoteAddr)
+		if common.TraceEnabled() {
+			logs.Trace("new %s connection with the goal of %s, remote address:%s", lk.ConnType, lk.Host, lk.RemoteAddr)
+		}
 		conn.CopyWaitGroup(src, targetConn, lk.Crypt, lk.Compress, nil, nil, false, nil)
 	}
 }

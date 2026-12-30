@@ -206,7 +206,9 @@ func (s *httpServer) serveHTTP(w http.ResponseWriter, r *http.Request, session *
 	if s.useCache && s.cacheHTTP(w, r, host, cfg, &proxy) {
 		return
 	}
-	logs.Trace("%s request, method %s, host %s, url %s, remote address %s", r.URL.Scheme, r.Method, r.Host, r.URL.Path, addr)
+	if common.TraceEnabled() {
+		logs.Trace("%s request, method %s, host %s, url %s, remote address %s", r.URL.Scheme, r.Method, r.Host, r.URL.Path, addr)
+	}
 	// NPS controls X-Forwarded-For through http_add_origin_header. Avoid a
 	// second automatic append by ReverseProxy, leaving the request intact.
 	request := new(http.Request)

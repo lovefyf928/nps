@@ -376,7 +376,9 @@ func (s *Sock5ModeServer) Start() error {
 			c.Close()
 			return
 		}
-		logs.Trace("New socks5 connection,client %d,remote address %s", s.task.Client.Id, c.RemoteAddr())
+		if common.TraceEnabled() {
+			logs.Trace("New socks5 connection,client %d,remote address %s", s.task.Client.Id, c.RemoteAddr())
+		}
 		defer s.task.Client.AddConn()
 		defer c.Close()
 		s.handleConn(c)
