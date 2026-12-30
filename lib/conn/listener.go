@@ -26,14 +26,15 @@ func NewKcpListenerAndProcess(addr string, f func(c net.Conn)) error {
 	}
 	for {
 		c, err := kcpListener.AcceptKCP()
-		SetUdpSession(c)
 		if err != nil {
-			logs.Warn(err)
-			continue
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				continue
+			}
+			return err
 		}
+		SetUdpSession(c)
 		go f(c)
 	}
-	return nil
 }
 
 func Accept(l net.Listener, f func(c net.Conn)) {
@@ -47,6 +48,9 @@ func Accept(l net.Listener, f func(c net.Conn)) {
 				break
 			}
 			logs.Warn(err)
+			if ne, ok := err.(net.Error); !ok || !ne.Temporary() {
+				return
+			}
 			continue
 		}
 		if c == nil {

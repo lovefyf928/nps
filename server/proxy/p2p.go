@@ -19,6 +19,7 @@ type P2PServer struct {
 type p2p struct {
 	visitorAddr  *net.UDPAddr
 	providerAddr *net.UDPAddr
+	expires      time.Time
 }
 
 func NewP2PServer(p2pPort int) *P2PServer {
@@ -31,50 +32,64 @@ func NewP2PServer(p2pPort int) *P2PServer {
 func (s *P2PServer) Start() error {
 	logs.Info("start p2p server port", s.p2pPort)
 	var err error
-	s.listener, err = net.ListenUDP("udp", &net.UDPAddr{net.ParseIP("0.0.0.0"), s.p2pPort, ""})
+	s.listener, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: s.p2pPort})
 	if err != nil {
 		return err
 	}
+	defer s.listener.Close()
+	return s.serve()
+}
+
+const rendezvousTimeout = 20 * time.Second
+
+// The listener owns all rendezvous state. The second arrival completes a
+// pair immediately, without concurrent map writes or a polling goroutine.
+func (s *P2PServer) serve() error {
+	buf := common.BufPoolUdp.Get().([]byte)
+	defer common.PutBufPoolUdp(buf)
+	var cleanup time.Time
 	for {
-		buf := common.BufPoolUdp.Get().([]byte)
+		if now := time.Now(); !now.Before(cleanup) {
+			for key, pair := range s.p2p {
+				if !now.Before(pair.expires) {
+					delete(s.p2p, key)
+				}
+			}
+			cleanup = now.Add(rendezvousTimeout)
+			if err := s.listener.SetReadDeadline(cleanup); err != nil {
+				return err
+			}
+		}
 		n, addr, err := s.listener.ReadFromUDP(buf)
 		if err != nil {
-			if strings.Contains(err.Error(), "use of closed network connection") {
-				break
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
 			}
-			continue
+			return err
 		}
-		go s.handleP2P(addr, string(buf[:n]))
+		s.handleP2P(addr, string(buf[:n]))
 	}
-	return nil
 }
 
 func (s *P2PServer) handleP2P(addr *net.UDPAddr, str string) {
-	var (
-		v  *p2p
-		ok bool
-	)
-	arr := strings.Split(str, common.CONN_DATA_SEQ)
-	if len(arr) < 2 {
+	arr := strings.SplitN(str, common.CONN_DATA_SEQ, 3)
+	if len(arr) < 2 || (arr[1] != common.WORK_P2P_VISITOR && arr[1] != common.WORK_P2P_PROVIDER) {
 		return
 	}
-	if v, ok = s.p2p[arr[0]]; !ok {
-		v = new(p2p)
-		s.p2p[arr[0]] = v
+	now := time.Now()
+	pair := s.p2p[arr[0]]
+	if pair == nil || !now.Before(pair.expires) {
+		pair = &p2p{expires: now.Add(rendezvousTimeout)}
+		s.p2p[arr[0]] = pair
 	}
-	logs.Trace("new p2p connection ,role %s , password %s ,local address %s", arr[1], arr[0], addr.String())
 	if arr[1] == common.WORK_P2P_VISITOR {
-		v.visitorAddr = addr
-		for i := 20; i > 0; i-- {
-			if v.providerAddr != nil {
-				s.listener.WriteTo([]byte(v.providerAddr.String()), v.visitorAddr)
-				s.listener.WriteTo([]byte(v.visitorAddr.String()), v.providerAddr)
-				break
-			}
-			time.Sleep(time.Second)
-		}
-		delete(s.p2p, arr[0])
+		pair.visitorAddr = addr
 	} else {
-		v.providerAddr = addr
+		pair.providerAddr = addr
+	}
+	if pair.visitorAddr != nil && pair.providerAddr != nil {
+		delete(s.p2p, arr[0])
+		s.listener.WriteToUDP([]byte(pair.providerAddr.String()), pair.visitorAddr)
+		s.listener.WriteToUDP([]byte(pair.visitorAddr.String()), pair.providerAddr)
 	}
 }

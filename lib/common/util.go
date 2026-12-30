@@ -145,7 +145,7 @@ func FileExists(name string) bool {
 
 //Judge whether the TCP port can open normally
 func TestTcpPort(port int) bool {
-	l, err := net.ListenTCP("tcp", &net.TCPAddr{net.ParseIP("0.0.0.0"), port, ""})
+	l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero, Port: port})
 	defer func() {
 		if l != nil {
 			l.Close()
@@ -159,7 +159,7 @@ func TestTcpPort(port int) bool {
 
 //Judge whether the UDP port can open normally
 func TestUdpPort(port int) bool {
-	l, err := net.ListenUDP("udp", &net.UDPAddr{net.ParseIP("0.0.0.0"), port, ""})
+	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
 	defer func() {
 		if l != nil {
 			l.Close()
