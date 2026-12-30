@@ -54,13 +54,10 @@ func main() {
 	if *logPath == "" {
 		*logPath = common.GetNpcLogPath()
 	}
-	if common.IsWindows() {
-		*logPath = strings.Replace(*logPath, "\\", "\\\\", -1)
-	}
 	if *debug {
 		logs.SetLogger(logs.AdapterConsole, `{"level":`+*logLevel+`,"color":true}`)
-	} else {
-		logs.SetLogger(logs.AdapterFile, `{"level":`+*logLevel+`,"filename":"`+*logPath+`","daily":false,"maxlines":100000,"color":true}`)
+	} else if err := common.SetFileLogger(*logPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Could not initialize service log: %v\n", err)
 	}
 
 	// init service

@@ -1,6 +1,9 @@
 package common
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -22,6 +25,21 @@ func SetLogLevel(level string) {
 	if n, err := strconv.Atoi(level); err == nil && n >= 0 && n <= logs.LevelDebug {
 		logs.SetLevel(n)
 	}
+}
+
+// SetFileLogger keeps current and rotated service logs owner-only on Unix.
+func SetFileLogger(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	cfg, err := json.Marshal(map[string]any{
+		"filename": path, "level": logs.GetBeeLogger().GetLevel(),
+		"daily": false, "maxlines": 100000, "perm": "0600", "rotateperm": "0600",
+	})
+	if err != nil {
+		return err
+	}
+	return logs.SetLogger(logs.AdapterFile, string(cfg))
 }
 
 func TraceEnabled() bool { return logs.GetBeeLogger().GetLevel() >= logs.LevelDebug }

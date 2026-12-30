@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 
 	"ehang.io/nps/lib/file"
@@ -54,9 +53,6 @@ func main() {
 	if logPath == "" {
 		logPath = common.GetLogPath()
 	}
-	if common.IsWindows() {
-		logPath = strings.Replace(logPath, "\\", "\\\\", -1)
-	}
 	// init service
 	options := make(service.KeyValue)
 	svcConfig := &service.Config{
@@ -67,7 +63,9 @@ func main() {
 	}
 	svcConfig.Arguments = append(svcConfig.Arguments, "service")
 	if len(os.Args) > 1 && os.Args[1] == "service" {
-		_ = logs.SetLogger(logs.AdapterFile, `{"level":`+level+`,"filename":"`+logPath+`","daily":false,"maxlines":100000,"color":true}`)
+		if err := common.SetFileLogger(logPath); err != nil {
+			log.Printf("Could not initialize service log: %v", err)
+		}
 	} else {
 		_ = logs.SetLogger(logs.AdapterConsole, `{"level":`+level+`,"color":true}`)
 	}
