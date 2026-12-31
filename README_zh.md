@@ -60,6 +60,8 @@ nps默认配置文件使用了80，443，8080，8024端口
 
 8024为网桥端口，用于客户端与服务器通信
 
+首次启动前，在安装目录的 `conf/nps.conf` 中设置独立的 `web_password`，也可以保留模板并在服务进程环境中设置 `NPS_WEB_PASSWORD`。密码为空时管理员无法登录。客户端使用配置文件时，可为指定客户端允许配置文件连接并使用其独立密钥。仅共享注册模式需要设置 `public_vkey` 或 `NPS_PUBLIC_VKEY`。升级前请检查原有配置并轮换旧的示例凭据。详见[升级和验证说明](docs/security-hardening.md)。
+
 - 启动
 
 对于linux|darwin ```sudo nps start```
@@ -69,8 +71,8 @@ nps默认配置文件使用了80，443，8080，8024端口
 ```安装后windows配置文件位于 C:\Program Files\nps，linux和darwin位于/etc/nps```
 
 **如果发现没有启动成功，可以查看日志(Windows日志文件位于当前运行目录下，linux和darwin位于/var/log/nps.log)**
-- 访问服务端ip:web服务端口（默认为8080）
-- 使用用户名和密码登陆（默认admin/123，正式使用一定要更改）
+- 在服务器本机或通过 SSH 隧道访问 `http://127.0.0.1:8080`
+- 用 `admin` 和上一步设置的密码登录
 - 创建客户端
 
 ### 客户端连接

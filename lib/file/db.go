@@ -2,7 +2,6 @@ package file
 
 import (
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -103,37 +102,110 @@ func (s *DbUtils) GetIdByVerifyKey(vKey string, addr string) (id int, err error)
 	return 0, errors.New("not found")
 }
 
-func (s *DbUtils) NewTask(t *Tunnel) (err error) {
-	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
+// Check quotas and shared secret/P2P names while holding taskMu, so a batch
+// of simultaneous registrations cannot all consume the last available slot.
+func (s *DbUtils) checkTask(t *Tunnel, prev *Tunnel) error {
+	secret := t.Mode == "secret" || t.Mode == "p2p"
+	if secret && strings.TrimSpace(t.Password) == "" {
+		return errors.New("a non-blank password is required for secret and P2P tasks")
+	}
+	var limit int
+	if t.Client != nil && (prev == nil || prev.Client == nil || prev.Client.Id != t.Client.Id) {
+		t.Client.RLock()
+		limit = t.Client.MaxTunnelNum
+		t.Client.RUnlock()
+	}
+	if !secret && limit == 0 {
+		return nil
+	}
+	count := 0
+	var err error
+	s.JsonDb.Tasks.Range(func(_, value any) bool {
 		v := value.(*Tunnel)
-		if (v.Mode == "secret" || v.Mode == "p2p") && v.Password == t.Password {
-			err = errors.New(fmt.Sprintf("secret mode keys %s must be unique", t.Password))
+		if v.Id == t.Id {
+			return true
+		}
+		if secret && (v.Mode == "secret" || v.Mode == "p2p") && v.Password == t.Password {
+			err = errors.New("secret mode keys must be unique")
 			return false
+		}
+		if limit != 0 && v.Client != nil && v.Client.Id == t.Client.Id {
+			count++
+			if count >= limit {
+				err = errors.New("the number of tunnels exceeds the limit")
+				return false
+			}
 		}
 		return true
 	})
-	if err != nil {
-		return
+	return err
+}
+
+func (s *DbUtils) NewTask(t *Tunnel) error {
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	if _, exists := db.Tasks.Load(t.Id); exists {
+		return errors.New("task id already in use")
+	}
+	if err := s.checkTask(t, nil); err != nil {
+		return err
 	}
 	t.Flow = new(Flow)
-	s.JsonDb.Tasks.Store(t.Id, t)
+	db.Tasks.Store(t.Id, t)
 	if !t.NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Delete(t.Id)
+			return err
+		}
 	}
-	return
+	return nil
 }
 
 func (s *DbUtils) UpdateTask(t *Tunnel) error {
-	s.JsonDb.Tasks.Store(t.Id, t)
+	return s.ReplaceTask(t, nil)
+}
+
+// ReplaceTask checks the proposed owner and credentials before changing the
+// listener. Only registration changes take taskMu, never forwarded traffic.
+// prepare must not call another task mutation method.
+func (s *DbUtils) ReplaceTask(t *Tunnel, prepare func() error) error {
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	previous, err := s.GetTask(t.Id)
+	if err != nil {
+		return err
+	}
+	if previous != t {
+		if err := s.checkTask(t, previous); err != nil {
+			return err
+		}
+		if prepare != nil {
+			if err := prepare(); err != nil {
+				return err
+			}
+		}
+		db.Tasks.Store(t.Id, t)
+	}
 	if !t.NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Store(t.Id, previous)
+			return err
+		}
 	}
 	return nil
 }
 
 func (s *DbUtils) DelTask(id int) error {
-	if v, ok := s.JsonDb.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
-		s.JsonDb.StoreTasksToJsonFile()
+	db := s.JsonDb
+	db.taskMu.Lock()
+	defer db.taskMu.Unlock()
+	if v, ok := db.Tasks.LoadAndDelete(id); ok && !v.(*Tunnel).NoStore {
+		if err := db.StoreTasksToJsonFile(); err != nil {
+			db.Tasks.Store(id, v)
+			return err
+		}
 	}
 	return nil
 }
@@ -141,8 +213,9 @@ func (s *DbUtils) DelTask(id int) error {
 // md5 password
 func (s *DbUtils) GetTaskByMd5Password(p string) (t *Tunnel) {
 	s.JsonDb.Tasks.Range(func(key, value interface{}) bool {
-		if crypt.Md5(value.(*Tunnel).Password) == p {
-			t = value.(*Tunnel)
+		v := value.(*Tunnel)
+		if (v.Mode == "secret" || v.Mode == "p2p") && strings.TrimSpace(v.Password) != "" && crypt.Md5(v.Password) == p {
+			t = v
 			return false
 		}
 		return true
@@ -168,7 +241,7 @@ func (s *DbUtils) DelHost(id int) error {
 	}
 	db.hostMu.Unlock()
 	if ok && !v.(*Host).NoStore {
-		db.StoreHostToJsonFile()
+		return db.StoreHostToJsonFile()
 	}
 	return nil
 }
@@ -217,12 +290,20 @@ func (s *DbUtils) saveHost(t *Host, update bool) error {
 	} else {
 		t.Flow = new(Flow)
 	}
+	defer db.hostMu.Unlock()
+	// Existing routes can continue serving until the replacement is saved.
 	db.Hosts.Store(t.Id, t)
-	db.routes.Store((*hostIndex)(nil))
-	db.hostMu.Unlock()
 	if !t.NoStore {
-		db.StoreHostToJsonFile()
+		if err := db.StoreHostToJsonFile(); err != nil {
+			if update {
+				db.Hosts.Store(t.Id, old)
+			} else {
+				db.Hosts.Delete(t.Id)
+			}
+			return err
+		}
 	}
+	db.routes.Store((*hostIndex)(nil))
 	return nil
 }
 
@@ -250,47 +331,74 @@ func (s *DbUtils) GetHost(start, length int, id int, search string) ([]*Host, in
 }
 
 func (s *DbUtils) DelClient(id int) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
 	if v, ok := s.JsonDb.Clients.LoadAndDelete(id); ok {
 		c := v.(*Client)
+		if !c.NoStore {
+			if err := s.JsonDb.StoreClientsToJsonFile(); err != nil {
+				s.JsonDb.Clients.Store(id, c)
+				return err
+			}
+		}
 		if c.Rate != nil {
 			c.Rate.Stop()
-		}
-		if !c.NoStore {
-			s.JsonDb.StoreClientsToJsonFile()
 		}
 	}
 	return nil
 }
 
 func (s *DbUtils) NewClient(c *Client) error {
-	var isNotSet bool
+	if c == nil {
+		return errors.New("missing client")
+	}
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	if c.Id == 0 {
+		for {
+			c.Id = int(s.JsonDb.GetClientId())
+			if _, exists := s.JsonDb.Clients.Load(c.Id); !exists {
+				break
+			}
+		}
+	} else if _, exists := s.JsonDb.Clients.Load(c.Id); exists {
+		return errors.New("client id already in use")
+	}
 	if c.WebUserName != "" && !s.VerifyUserName(c.WebUserName, c.Id) {
 		return errors.New("web login username duplicate, please reset")
 	}
-reset:
-	if c.VerifyKey == "" || isNotSet {
-		isNotSet = true
-		c.VerifyKey = crypt.GetRandomString(16)
-	}
-	if !s.VerifyVkey(c.VerifyKey, c.Id) {
-		if isNotSet {
-			goto reset
+	if c.VerifyKey == "" {
+		for {
+			c.VerifyKey = crypt.GetRandomString(16)
+			if c.VerifyKey == "" {
+				return errors.New("could not generate a client key")
+			}
+			if s.VerifyVkey(c.VerifyKey, c.Id) {
+				break
+			}
 		}
+	} else if strings.TrimSpace(c.VerifyKey) == "" {
+		return errors.New("client key must not be blank")
+	} else if !s.VerifyVkey(c.VerifyKey, c.Id) {
 		return errors.New("Vkey duplicate, please reset")
+	}
+	if c.Cnf == nil {
+		c.Cnf = new(Config)
 	}
 	c.Rate = nil
 	if err := c.SetRateLimit(c.RateLimit); err != nil {
 		return err
-	}
-	if c.Id == 0 {
-		c.Id = int(s.JsonDb.GetClientId())
 	}
 	if c.Flow == nil {
 		c.Flow = new(Flow)
 	}
 	s.JsonDb.Clients.Store(c.Id, c)
 	if !c.NoStore {
-		s.JsonDb.StoreClientsToJsonFile()
+		if err := s.JsonDb.StoreClientsToJsonFile(); err != nil {
+			s.JsonDb.Clients.CompareAndDelete(c.Id, c)
+			c.Rate.Stop()
+			return err
+		}
 	}
 	return nil
 }
@@ -323,6 +431,75 @@ func (s *DbUtils) VerifyUserName(username string, id int) (res bool) {
 		return true
 	})
 	return res
+}
+
+// EditClient checks changes against the same registry lock used by NewClient.
+// The input only contains submitted settings. Live counters and the limiter
+// must stay attached to the existing client.
+func (s *DbUtils) EditClient(id int, next *Client, admin, allowRename bool) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	current, err := s.GetClient(id)
+	if err != nil {
+		return err
+	}
+	if next == nil || next.Cnf == nil || (admin && next.Flow == nil) {
+		return errors.New("incomplete client settings")
+	}
+	if (admin || allowRename) && next.WebUserName != "" && !s.VerifyUserName(next.WebUserName, id) {
+		return errors.New("web login username duplicate, please reset")
+	}
+	if admin {
+		if strings.TrimSpace(next.VerifyKey) == "" {
+			return errors.New("client key must not be blank")
+		}
+		if !s.VerifyVkey(next.VerifyKey, id) {
+			return errors.New("Vkey duplicate, please reset")
+		}
+	}
+	current.Lock()
+	if admin {
+		if err := current.SetRateLimit(next.RateLimit); err != nil {
+			current.Unlock()
+			return err
+		}
+		current.VerifyKey = next.VerifyKey
+		current.Flow.SetLimit(next.Flow.FlowLimit)
+		current.MaxConn = next.MaxConn
+		current.MaxTunnelNum = next.MaxTunnelNum
+	}
+	current.Remark = next.Remark
+	*current.Cnf = *next.Cnf
+	if admin || allowRename {
+		current.WebUserName = next.WebUserName
+	}
+	current.WebPassword = next.WebPassword
+	current.ConfigConnAllow = next.ConfigConnAllow
+	current.Unlock()
+	if !current.NoStore {
+		return s.JsonDb.StoreClientsToJsonFile()
+	}
+	return nil
+}
+
+func (s *DbUtils) SetClientStatus(id int, enabled bool) error {
+	s.JsonDb.clientMu.Lock()
+	defer s.JsonDb.clientMu.Unlock()
+	client, err := s.GetClient(id)
+	if err != nil {
+		return err
+	}
+	client.Lock()
+	if enabled && strings.TrimSpace(client.VerifyKey) == "" {
+		client.Unlock()
+		return errors.New("client key must not be blank")
+	}
+	client.Status = enabled
+	client.Unlock()
+	if !client.NoStore {
+		return s.JsonDb.StoreClientsToJsonFile()
+	}
+	return nil
 }
 
 func (s *DbUtils) UpdateClient(t *Client) error {

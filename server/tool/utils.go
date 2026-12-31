@@ -2,11 +2,13 @@ package tool
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"time"
 
 	"ehang.io/nps/lib/common"
 	"github.com/astaxie/beego"
+	"github.com/astaxie/beego/logs"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/load"
 	"github.com/shirou/gopsutil/v3/mem"
@@ -14,7 +16,7 @@ import (
 )
 
 var (
-	ports       []int
+	ports       map[int]bool
 	systemStats statsCache
 	historyMu   sync.RWMutex
 	history     []map[string]interface{}
@@ -27,15 +29,31 @@ func StartSystemInfo() {
 }
 
 func InitAllowPort() {
-	p := beego.AppConfig.String("allow_ports")
-	ports = common.GetPorts(p)
+	ports = portAllowlist(beego.AppConfig.String("allow_ports"))
+	if ports != nil && len(ports) == 0 {
+		logs.Error("Invalid allow_ports setting. No listening ports will be allowed.")
+	}
+}
+
+// nil means no restriction was configured. An invalid explicit list permits
+// no ports, and a large configured range still takes one lookup per bind.
+func portAllowlist(value string) map[int]bool {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	parsed := common.GetPorts(value)
+	allowed := make(map[int]bool, len(parsed))
+	for _, p := range parsed {
+		allowed[p] = true
+	}
+	return allowed
 }
 
 func PortAllowed(p int, m string) bool {
 	if m == "p2p" || m == "secret" {
 		return true
 	}
-	return p >= 0 && p <= 65535 && (len(ports) == 0 || common.InIntArr(ports, p))
+	return p >= 0 && p <= 65535 && (ports == nil || ports[p])
 }
 
 func TestServerPort(p int, m string) (b bool) {

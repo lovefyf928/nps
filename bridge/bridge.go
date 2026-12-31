@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,11 +48,14 @@ func (c *Client) ClientVersion() string {
 }
 
 type Bridge struct {
-	clientsMu      sync.Mutex // serialize reconnects and removal, never held for I/O
-	TunnelPort     int        //通信隧道端口
-	Client         sync.Map
-	Register       sync.Map
-	tunnelType     string //bridge type kcp or tcp
+	clientsMu  sync.Mutex // serialize reconnects and removal, never held for I/O
+	TunnelPort int        //通信隧道端口
+	Client     sync.Map
+	Register   sync.Map
+	tunnelType string //bridge type kcp or tcp
+	// StartTask reports whether the listener was bound before acknowledging
+	// configuration. OpenTask remains available to older bridge integrations.
+	StartTask      func(*file.Tunnel) error
 	OpenTask       chan *file.Tunnel
 	CloseTask      chan *file.Tunnel
 	CloseClient    chan int
@@ -124,19 +128,12 @@ func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn) {
 	s.delClient(id, c)
 }
 
-// 验证失败，返回错误验证flag，并且关闭连接
-func (s *Bridge) verifyError(c *conn.Conn) {
-	c.Write([]byte(common.VERIFY_EER))
-}
-
-func (s *Bridge) verifySuccess(c *conn.Conn) {
-	c.Write([]byte(common.VERIFY_SUCCESS))
-}
-
 func (s *Bridge) cliProcess(c *conn.Conn) {
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	//read test flag
 	if _, err := c.GetShortContent(3); err != nil {
 		logs.Info("The client %s connect error", c.Conn.RemoteAddr(), err.Error())
+		c.Close()
 		return
 	}
 	//version check
@@ -166,16 +163,21 @@ func (s *Bridge) cliProcess(c *conn.Conn) {
 	id, err := file.GetDb().GetIdByVerifyKey(string(buf), c.Conn.RemoteAddr().String())
 	if err != nil {
 		logs.Info("Current client connection validation error, close this client:", c.Conn.RemoteAddr())
-		s.verifyError(c)
+		_, _ = c.Write([]byte(common.VERIFY_EER))
+		c.Close()
 		return
-	} else {
-		s.verifySuccess(c)
 	}
-	if flag, err := c.ReadFlag(); err == nil {
-		s.typeDeal(flag, c, id, string(vs))
-	} else {
-		logs.Warn(err, flag)
+	if _, err = c.Write([]byte(common.VERIFY_SUCCESS)); err != nil {
+		c.Close()
+		return
 	}
+	flag, err := c.ReadFlag()
+	if err != nil {
+		c.Close()
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	s.typeDeal(flag, c, id, string(vs))
 	return
 }
 
@@ -270,24 +272,30 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 			c.Close()
 			return
 		}
-		binary.Write(c, binary.LittleEndian, isPub)
+		if err := binary.Write(c, binary.LittleEndian, isPub); err != nil {
+			c.Close()
+			return
+		}
 		go s.getConfig(c, isPub, client)
+		return
 	case common.WORK_REGISTER:
 		go s.register(c)
 	case common.WORK_SECRET:
 		if b, err := c.GetShortContent(32); err == nil {
 			s.SecretChan <- conn.NewSecret(string(b), c)
 		} else {
+			c.Close()
 			logs.Error("secret error, failed to match the key successfully")
 		}
 	case common.WORK_FILE:
 		muxConn := nps_mux.NewMux(c.Conn, s.tunnelType, s.disconnectTime)
 		s.attach(id, NewClient(nil, muxConn, nil, vs))
 	case common.WORK_P2P:
+		defer c.Close()
 		//read md5 secret
 		if b, err := c.GetShortContent(32); err != nil {
 			logs.Error("p2p error,", err.Error())
-		} else if t := file.GetDb().GetTaskByMd5Password(string(b)); t == nil {
+		} else if t := file.GetDb().GetTaskByMd5Password(string(b)); t == nil || t.Mode != "p2p" || !t.Enabled() {
 			logs.Error("p2p error, failed to match the key successfully")
 		} else {
 			if v, ok := s.Client.Load(t.Client.Id); !ok {
@@ -314,6 +322,9 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 				c.WriteLenContent([]byte(svrAddr))
 			}
 		}
+	default:
+		c.Close()
+		return
 	}
 	c.SetAlive(s.tunnelType)
 	return
@@ -321,6 +332,7 @@ func (s *Bridge) typeDeal(typeVal string, c *conn.Conn, id int, vs string) {
 
 // register ip
 func (s *Bridge) register(c *conn.Conn) {
+	defer c.Close()
 	var hour int32
 	if err := binary.Read(c, binary.LittleEndian, &hour); err == nil {
 		s.Register.Store(common.GetIpByAddr(c.Conn.RemoteAddr().String()), time.Now().Add(time.Hour*time.Duration(hour)))
@@ -420,11 +432,18 @@ func (s *Bridge) ping() {
 
 // get config and add task from client config
 func (s *Bridge) getConfig(c *conn.Conn, isPub bool, client *file.Client) {
+	defer c.Close()
 	var fail bool
+	var temporary bool
 loop:
 	for {
+		_ = c.SetDeadline(time.Now().Add(60 * time.Second))
 		flag, err := c.ReadFlag()
 		if err != nil {
+			break
+		}
+		if isPub && !temporary && (flag == common.NEW_HOST || flag == common.NEW_TASK) {
+			c.WriteAddFail()
 			break
 		}
 		switch flag {
@@ -432,7 +451,7 @@ loop:
 			if b, err := c.GetShortContent(32); err != nil {
 				break loop
 			} else {
-				var str string
+				var str strings.Builder
 				id, err := file.GetDb().GetClientIdByVkey(string(b))
 				if err != nil {
 					break loop
@@ -440,39 +459,45 @@ loop:
 				file.GetDb().JsonDb.Hosts.Range(func(key, value interface{}) bool {
 					v := value.(*file.Host)
 					if v.Client.Id == id {
-						str += v.Remark + common.CONN_DATA_SEQ
+						str.WriteString(v.Remark)
+						str.WriteString(common.CONN_DATA_SEQ)
 					}
 					return true
 				})
 				file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
 					v := value.(*file.Tunnel)
-					//if _, ok := s.runList[v.Id]; ok && v.Client.Id == id {
 					if _, ok := s.runList.Load(v.Id); ok && v.Client.Id == id {
-						str += v.Remark + common.CONN_DATA_SEQ
+						str.WriteString(v.Remark)
+						str.WriteString(common.CONN_DATA_SEQ)
 					}
 					return true
 				})
-				binary.Write(c, binary.LittleEndian, int32(len([]byte(str))))
-				binary.Write(c, binary.LittleEndian, []byte(str))
+				_ = c.WriteLenContent([]byte(str.String()))
+				break loop
 			}
 		case common.NEW_CONF:
-			var err error
-			if client, err = c.GetConfigInfo(); err != nil {
+			if !isPub || temporary {
 				fail = true
 				c.WriteAddFail()
 				break loop
-			} else {
-				if err = file.GetDb().NewClient(client); err != nil {
-					fail = true
-					c.WriteAddFail()
-					break loop
-				}
-				c.WriteAddOk()
-				client.RLock()
-				key := client.VerifyKey
-				client.RUnlock()
-				c.Write([]byte(key))
-				s.attach(client.Id, NewClient(nil, nil, nil, ""))
+			}
+			next, err := c.GetConfigInfo()
+			if err != nil || file.GetDb().NewClient(next) != nil {
+				c.WriteAddFail()
+				break loop
+			}
+			client, temporary = next, true
+			s.attach(client.Id, NewClient(nil, nil, nil, ""))
+			client.RLock()
+			key := client.VerifyKey
+			client.RUnlock()
+			if err := c.WriteAddOk(); err != nil {
+				fail = true
+				break loop
+			}
+			if _, err := c.Write([]byte(key)); err != nil {
+				fail = true
+				break loop
 			}
 		case common.NEW_HOST:
 			h, err := c.GetHostInfo()
@@ -492,7 +517,10 @@ loop:
 					break loop
 				}
 			}
-			c.WriteAddOk()
+			if err := c.WriteAddOk(); err != nil {
+				fail = true
+				break loop
+			}
 		case common.NEW_TASK:
 			if t, err := c.GetTaskInfo(); err != nil {
 				fail = true
@@ -501,14 +529,10 @@ loop:
 			} else {
 				ports := common.GetPorts(t.Ports)
 				targets := common.GetPorts(t.Target.TargetStr)
-				if len(ports) > 1 && (t.Mode == "tcp" || t.Mode == "udp") && (len(ports) != len(targets)) {
-					fail = true
-					c.WriteAddFail()
-					break loop
-				} else if t.Mode == "secret" || t.Mode == "p2p" {
-					ports = append(ports, 0)
+				if t.Mode == "secret" || t.Mode == "p2p" {
+					ports = []int{0}
 				}
-				if len(ports) == 0 {
+				if len(ports) == 0 || (len(ports) > 1 && len(ports) != len(targets)) {
 					fail = true
 					c.WriteAddFail()
 					break loop
@@ -540,27 +564,45 @@ loop:
 					tl.StripPre = t.StripPre
 					tl.MultiAccount = t.MultiAccount
 					if !client.HasTunnel(tl) {
-						if err := file.GetDb().NewTask(tl); err != nil {
-							logs.Notice("Add task error ", err.Error())
+						if err := s.registerTask(file.GetDb(), tl); err != nil {
+							logs.Notice("Add task error: %v", err)
 							fail = true
 							c.WriteAddFail()
 							break loop
-						}
-						if b := tool.TestServerPort(tl.Port, tl.Mode); !b && t.Mode != "secret" && t.Mode != "p2p" {
-							fail = true
-							c.WriteAddFail()
-							break loop
-						} else {
-							s.OpenTask <- tl
 						}
 					}
-					c.WriteAddOk()
+					if err := c.WriteAddOk(); err != nil {
+						fail = true
+						break loop
+					}
 				}
 			}
+		default:
+			fail = true
+			c.WriteAddFail()
+			break loop
 		}
 	}
-	if fail && client != nil {
+	if fail && temporary {
 		s.DelClient(client.Id)
 	}
-	c.Close()
+}
+
+func (s *Bridge) registerTask(db *file.DbUtils, t *file.Tunnel) error {
+	if s.StartTask == nil && !tool.TestServerPort(t.Port, t.Mode) {
+		return errors.New("port unavailable")
+	}
+	if err := db.NewTask(t); err != nil {
+		return err
+	}
+	if s.StartTask == nil {
+		s.OpenTask <- t
+		return nil
+	}
+	if err := s.StartTask(t); err != nil {
+		// Failed registrations must not look like an existing task on retry.
+		_ = db.DelTask(t.Id)
+		return err
+	}
+	return nil
 }

@@ -48,6 +48,7 @@ func authContext(t *testing.T, form url.Values) *context.Context {
 }
 
 func TestWebLogin(t *testing.T) {
+	setupLoginManager(t)
 	old := server.Bridge
 	server.Bridge = &bridge.Bridge{}
 	t.Cleanup(func() { server.Bridge = old })
@@ -73,7 +74,10 @@ func TestWebLogin(t *testing.T) {
 			ctx := authContext(t, tc.form)
 			ip := ctx.Input.IP()
 			t.Cleanup(func() {
-				ipRecord.Delete(ip)
+				if stored := ctx.Input.CruSession; stored != nil {
+					p, _ := session.GetProvider("memory")
+					p.SessionDestroy(stored.SessionID())
+				}
 				server.Bridge.Register.Delete(ip)
 			})
 			c := new(LoginController)
@@ -121,8 +125,11 @@ func TestAPIAuthentication(t *testing.T) {
 			c := new(BaseController)
 			c.Init(ctx, "IndexController", "Index", c)
 			c.Prepare()
-			if (c.GetSession("isAdmin") == true) != tc.wantAdmin {
-				t.Errorf("admin = %v, want %v", c.GetSession("isAdmin"), tc.wantAdmin)
+			if c.admin != tc.wantAdmin || (c.Data["isAdmin"] == true) != tc.wantAdmin {
+				t.Errorf("request admin = %v, want %v", c.admin, tc.wantAdmin)
+			}
+			if c.GetSession("isAdmin") != nil || c.GetSession("auth") != nil {
+				t.Error("API authentication changed browser session")
 			}
 			if tc.wantAdmin {
 				if ctx.ResponseWriter.Started {
@@ -132,6 +139,43 @@ func TestAPIAuthentication(t *testing.T) {
 				t.Error("expected redirect to login")
 			}
 		})
+	}
+}
+
+func TestAPIRequestPreservesClientRole(t *testing.T) {
+	setAuthConfig(t, "auth_key", "configured")
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	ctx := authContext(t, url.Values{"timestamp": {ts}, "auth_key": {crypt.Md5("configured" + ts)}})
+	c := new(BaseController)
+	c.Init(ctx, "ClientController", "List", c)
+	c.SetSession("auth", true)
+	c.SetSession("isAdmin", false)
+	c.SetSession("clientId", 7)
+	c.Prepare()
+	if !c.admin || c.clientID != 0 || c.GetSession("isAdmin") != false || c.GetSession("clientId") != 7 {
+		t.Fatal("API permissions must be confined to the current request")
+	}
+	next := authContext(t, nil)
+	next.Input.CruSession = ctx.Input.CruSession
+	browser := new(BaseController)
+	browser.Init(next, "ClientController", "List", browser)
+	browser.Prepare()
+	if browser.admin || browser.clientID != 7 || next.Input.Query("client_id") != "7" {
+		t.Fatal("the next browser request should keep its original client scope")
+	}
+}
+
+func TestSessionRequiresExplicitRoleAndClientID(t *testing.T) {
+	for _, role := range []interface{}{nil, "unknown", false} {
+		ctx := authContext(t, nil)
+		c := new(BaseController)
+		c.Init(ctx, "ClientController", "List", c)
+		c.SetSession("auth", true)
+		c.SetSession("isAdmin", role)
+		c.Prepare()
+		if c.admin || ctx.ResponseWriter.Status != http.StatusFound {
+			t.Errorf("incomplete session with role %v should require login", role)
+		}
 	}
 }
 

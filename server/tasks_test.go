@@ -110,6 +110,26 @@ func TestTaskEditWithOpenStream(t *testing.T) {
 	echo(probe)
 	probe.Close()
 
+	// A rejected credential change must leave the previous listener usable.
+	if err := db.NewTask(&file.Tunnel{Id: 4568, Mode: "p2p", Password: "taken", NoStore: true}); err != nil {
+		t.Fatal(err)
+	}
+	previousListener, _ := RunList.Load(prev.Id)
+	duplicate := task()
+	duplicate.Mode, duplicate.Password = "secret", "taken"
+	if err := editTask(db, duplicate); err == nil {
+		t.Fatal("accepted duplicate task credentials")
+	}
+	if got, _ := db.GetTask(prev.Id); got != prev {
+		t.Fatal("credential rejection replaced the task")
+	}
+	if listener, _ := RunList.Load(prev.Id); listener != previousListener {
+		t.Fatal("credential rejection should not restart the active listener")
+	}
+	probe = dial()
+	echo(probe)
+	probe.Close()
+
 	next := task()
 	if err := editTask(db, next); err != nil {
 		t.Fatal(err)
@@ -129,7 +149,7 @@ func TestTaskEditWithOpenStream(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if f := next.Flow.Snapshot(); f.InletFlow != 16 || f.ExportFlow != 16 {
+	if f := next.Flow.Snapshot(); f.InletFlow != 20 || f.ExportFlow != 20 {
 		t.Fatalf("unexpected totals %+v", f)
 	}
 }

@@ -2,11 +2,12 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"math"
 	"math/rand"
@@ -31,8 +32,8 @@ import (
 
 func GetTaskStatus(path string) {
 	cnf, err := config.NewConfig(path)
-	if err != nil {
-		log.Fatalln(err)
+	if err != nil || cnf == nil || cnf.CommonConfig == nil {
+		log.Fatalln("Unable to load the configuration or missing [common] section")
 	}
 	c, err := NewConn(cnf.CommonConfig.Tp, cnf.CommonConfig.VKey, cnf.CommonConfig.Server, common.WORK_CONFIG, cnf.CommonConfig.ProxyUrl)
 	if err != nil {
@@ -41,22 +42,38 @@ func GetTaskStatus(path string) {
 	if _, err := c.Write([]byte(common.WORK_STATUS)); err != nil {
 		log.Fatalln(err)
 	}
-	//read now vKey and write to server
-	if f, err := common.ReadAllFromFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt")); err != nil {
-		log.Fatalln(err)
-	} else if _, err := c.Write([]byte(crypt.Md5(string(f)))); err != nil {
+	var isPub bool
+	if err := binary.Read(c, binary.LittleEndian, &isPub); err != nil {
 		log.Fatalln(err)
 	}
-	var isPub bool
-	binary.Read(c, binary.LittleEndian, &isPub)
+	key := cnf.CommonConfig.VKey
+	if isPub {
+		// Only shared-key registration issues a temporary client key.
+		f, err := os.Open(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"))
+		if err != nil {
+			log.Fatalln(err)
+		}
+		b, err := io.ReadAll(io.LimitReader(f, 17))
+		_ = f.Close()
+		if err != nil || len(b) != 16 {
+			log.Fatalln("Invalid temporary client key file")
+		}
+		key = string(b)
+	}
+	if _, err := c.Write([]byte(crypt.Md5(key))); err != nil {
+		log.Fatalln(err)
+	}
 	if l, err := c.GetLen(); err != nil {
 		log.Fatalln(err)
 	} else if b, err := c.GetShortContent(l); err != nil {
 		log.Fatalln(err)
 	} else {
-		arr := strings.Split(string(b), common.CONN_DATA_SEQ)
+		active := make(map[string]bool)
+		for _, remark := range strings.Split(string(b), common.CONN_DATA_SEQ) {
+			active[remark] = true
+		}
 		for _, v := range cnf.Hosts {
-			if common.InStrArr(arr, v.Remark) {
+			if active[v.Remark] {
 				log.Println(v.Remark, "ok")
 			} else {
 				log.Println(v.Remark, "not running")
@@ -64,8 +81,8 @@ func GetTaskStatus(path string) {
 		}
 		for _, v := range cnf.Tasks {
 			ports := common.GetPorts(v.Ports)
-			if v.Mode == "secret" {
-				ports = append(ports, 0)
+			if v.Mode == "secret" || v.Mode == "p2p" {
+				ports = []int{0}
 			}
 			for _, vv := range ports {
 				var remark string
@@ -74,7 +91,7 @@ func GetTaskStatus(path string) {
 				} else {
 					remark = v.Remark
 				}
-				if common.InStrArr(arr, remark) {
+				if active[remark] {
 					log.Println(remark, "ok")
 				} else {
 					log.Println(remark, "not running")
@@ -88,96 +105,100 @@ func GetTaskStatus(path string) {
 var errAdd = errors.New("The server returned an error, which port or host may have been occupied or not allowed to open.")
 
 func StartFromFile(path string) {
-	first := true
 	cnf, err := config.NewConfig(path)
-	if err != nil || cnf.CommonConfig == nil {
-		logs.Error("Config file %s loading error %s", path, err.Error())
-		os.Exit(0)
-	}
-	logs.Info("Loading configuration file %s successfully", path)
-
-re:
-	if first || cnf.CommonConfig.AutoReconnection {
-		if !first {
-			logs.Info("Reconnecting...")
-			time.Sleep(time.Second * 5)
-		}
-	} else {
+	if err != nil || cnf == nil || cnf.CommonConfig == nil {
+		logs.Error("Could not load configuration %s. Check the file and [common] section.", path)
 		return
 	}
-	first = false
-	c, err := NewConn(cnf.CommonConfig.Tp, cnf.CommonConfig.VKey, cnf.CommonConfig.Server, common.WORK_CONFIG, cnf.CommonConfig.ProxyUrl)
-	if err != nil {
-		logs.Error(err)
-		goto re
+	logs.Info("Loading configuration file %s successfully", path)
+	cfg := cnf.CommonConfig
+	for first := true; first || cfg.AutoReconnection; first = false {
+		if !first {
+			logs.Info("Reconnecting...")
+			time.Sleep(5 * time.Second)
+		}
+		c, err := NewConn(cfg.Tp, cfg.VKey, cfg.Server, common.WORK_CONFIG, cfg.ProxyUrl)
+		if err != nil {
+			logs.Error(err)
+			continue
+		}
+		key, shared, err := applyConfig(c, cnf)
+		if err != nil {
+			logs.Error(err)
+			continue
+		}
+		if shared {
+			if err := common.WritePrivateFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), func(w io.Writer) error {
+				_, err := io.WriteString(w, key)
+				return err
+			}); err != nil {
+				logs.Warn("Could not cache the temporary client key. The status command may be unavailable.")
+			}
+		}
+		// Do not start local listeners until all registrations have succeeded.
+		locals := newLocalGroup()
+		for _, task := range cnf.Tasks {
+			if task.Mode == "file" {
+				go locals.startLocalFileServer(cfg, task, key)
+			}
+		}
+		for _, local := range cnf.LocalServer {
+			go locals.startLocalServer(local, cfg)
+		}
+		logs.Notice("Configuration applied. Use your configured credentials to sign in to the Web console.")
+		NewRPClient(cfg.Server, key, cfg.Tp, cfg.ProxyUrl, cnf, cfg.DisconnectTime).Start()
+		locals.close()
 	}
-	var isPub bool
-	binary.Read(c, binary.LittleEndian, &isPub)
+}
 
-	// get tmp password
-	var b []byte
-	vkey := cnf.CommonConfig.VKey
-	if isPub {
-		// send global configuration to server and get status of config setting
+// Close the short-lived registration connection before starting the relay or
+// waiting for a retry. Each port in a range has a separate acknowledgement.
+func applyConfig(c *conn.Conn, cnf *config.Config) (string, bool, error) {
+	defer c.Close()
+	var shared bool
+	if err := binary.Read(c, binary.LittleEndian, &shared); err != nil {
+		return "", false, err
+	}
+	key := cnf.CommonConfig.VKey
+	if shared {
 		if _, err := c.SendInfo(cnf.CommonConfig.Client, common.NEW_CONF); err != nil {
-			logs.Error(err)
-			goto re
+			return "", false, err
 		}
 		if !c.GetAddStatus() {
-			logs.Error("the web_user may have been occupied!")
-			goto re
+			return "", false, errors.New("configuration registration was rejected")
 		}
-
-		if b, err = c.GetShortContent(16); err != nil {
-			logs.Error(err)
-			goto re
+		b, err := c.GetShortContent(16)
+		if err != nil {
+			return "", false, err
 		}
-		vkey = string(b)
+		key = string(b)
 	}
-	ioutil.WriteFile(filepath.Join(common.GetTmpPath(), "npc_vkey.txt"), []byte(vkey), 0600)
-
-	//send hosts to server
-	for _, v := range cnf.Hosts {
-		if _, err := c.SendInfo(v, common.NEW_HOST); err != nil {
-			logs.Error(err)
-			goto re
+	for _, h := range cnf.Hosts {
+		if _, err := c.SendInfo(h, common.NEW_HOST); err != nil {
+			return "", false, err
 		}
 		if !c.GetAddStatus() {
-			logs.Error(errAdd, v.Host)
-			goto re
+			return "", false, errAdd
 		}
 	}
-
-	//send  task to server
-	for _, v := range cnf.Tasks {
-		if _, err := c.SendInfo(v, common.NEW_TASK); err != nil {
-			logs.Error(err)
-			goto re
+	for _, task := range cnf.Tasks {
+		if _, err := c.SendInfo(task, common.NEW_TASK); err != nil {
+			return "", false, err
 		}
-		if !c.GetAddStatus() {
-			logs.Error(errAdd, v.Ports, v.Remark)
-			goto re
+		count := len(common.GetPorts(task.Ports))
+		if task.Mode == "secret" || task.Mode == "p2p" {
+			count = 1
 		}
-		if v.Mode == "file" {
-			//start local file server
-			go startLocalFileServer(cnf.CommonConfig, v, vkey)
+		if count == 0 {
+			return "", false, errAdd
+		}
+		for i := 0; i < count; i++ {
+			if !c.GetAddStatus() {
+				return "", false, errAdd
+			}
 		}
 	}
-
-	//create local server secret or p2p
-	for _, v := range cnf.LocalServer {
-		go StartLocalServer(v, cnf.CommonConfig)
-	}
-
-	c.Close()
-	if cnf.CommonConfig.Client.WebUserName == "" || cnf.CommonConfig.Client.WebPassword == "" {
-		logs.Notice("web access login username:user password:%s", vkey)
-	} else {
-		logs.Notice("web access login username:%s password:%s", cnf.CommonConfig.Client.WebUserName, cnf.CommonConfig.Client.WebPassword)
-	}
-	NewRPClient(cnf.CommonConfig.Server, vkey, cnf.CommonConfig.Tp, cnf.CommonConfig.ProxyUrl, cnf, cnf.CommonConfig.DisconnectTime).Start()
-	CloseLocalServer()
-	goto re
+	return key, shared, nil
 }
 
 // Create a new connection with the server and verify it
@@ -189,7 +210,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 		if proxyUrl != "" {
 			u, er := url.Parse(proxyUrl)
 			if er != nil {
-				return nil, er
+				return nil, errors.New("invalid proxy URL")
 			}
 			switch u.Scheme {
 			case "socks5":
@@ -245,8 +266,8 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 	}
 	if s, err := c.ReadFlag(); err != nil {
 		return nil, err
-	} else if s == common.VERIFY_EER {
-		return nil, errors.New(fmt.Sprintf("Validation key %s incorrect", vkey))
+	} else if s != common.VERIFY_SUCCESS {
+		return nil, errors.New("server rejected the verification key")
 	}
 	if _, err := c.Write([]byte(connType)); err != nil {
 		return nil, err
@@ -256,7 +277,7 @@ func NewConn(tp string, vkey string, server string, connType string, proxyUrl st
 	return c, nil
 }
 
-//http proxy connection
+// http proxy connection
 func NewHttpProxyConn(url *url.URL, remoteAddr string) (net.Conn, error) {
 	req, err := http.NewRequest("CONNECT", "http://"+remoteAddr, nil)
 	if err != nil {
@@ -283,7 +304,7 @@ func NewHttpProxyConn(url *url.URL, remoteAddr string) (net.Conn, error) {
 	return proxyConn, nil
 }
 
-//get a basic auth string
+// get a basic auth string
 func basicAuth(username, password string) string {
 	auth := username + ":" + password
 	return base64.StdEncoding.EncodeToString([]byte(auth))
@@ -305,11 +326,15 @@ func getRemoteAddressFromServer(rAddr string, localConn *net.UDPConn, md5Passwor
 	return nil
 }
 
-func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress string, c net.PacketConn, err error) {
+func handleP2PUdp(ctx context.Context, localAddr, rAddr, md5Password, role string) (remoteAddress string, c net.PacketConn, err error) {
 	localConn, err := newUdpConnByAddr(localAddr)
 	if err != nil {
 		return
 	}
+	defer localConn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = localConn.Close() })
+	defer stop()
+	_ = localConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	err = getRemoteAddressFromServer(rAddr, localConn, md5Password, role, 0)
 	if err != nil {
 		logs.Error(err)
@@ -350,6 +375,9 @@ func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress str
 	if remoteAddress, err = sendP2PTestMsg(localConn, remoteAddr1, remoteAddr2, remoteAddr3); err != nil {
 		return
 	}
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	c, err = newUdpConnByAddr(localAddr)
 	return
 }
@@ -357,8 +385,8 @@ func handleP2PUdp(localAddr, rAddr, md5Password, role string) (remoteAddress str
 func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr3 string) (string, error) {
 	logs.Trace(remoteAddr3, remoteAddr2, remoteAddr1)
 	defer localConn.Close()
-	isClose := false
-	defer func() { isClose = true }()
+	done := make(chan struct{})
+	defer close(done)
 	interval, err := getAddrInterval(remoteAddr1, remoteAddr2, remoteAddr3)
 	if err != nil {
 		return "", err
@@ -377,10 +405,9 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 		defer ticker.Stop()
 		for {
 			select {
+			case <-done:
+				return
 			case <-ticker.C:
-				if isClose {
-					return
-				}
 				if _, err := localConn.WriteTo([]byte(common.WORK_P2P_CONNECT), remoteUdpAddr); err != nil {
 					return
 				}
@@ -403,10 +430,9 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 					defer ticker.Stop()
 					for {
 						select {
+						case <-done:
+							return
 						case <-ticker.C:
-							if isClose {
-								return
-							}
 							if _, err := localConn.WriteTo([]byte(common.WORK_P2P_CONNECT), remoteUdpAddr); err != nil {
 								return
 							}
@@ -442,7 +468,7 @@ func sendP2PTestMsg(localConn *net.UDPConn, remoteAddr1, remoteAddr2, remoteAddr
 			go func() {
 				for i := 20; i > 0; i-- {
 					logs.Trace("try send receive success packet to target %s", addr.String())
-					if _, err = localConn.WriteTo([]byte(common.WORK_P2P_SUCCESS), addr); err != nil {
+					if _, writeErr := localConn.WriteTo([]byte(common.WORK_P2P_SUCCESS), addr); writeErr != nil {
 						return
 					}
 					time.Sleep(time.Second)

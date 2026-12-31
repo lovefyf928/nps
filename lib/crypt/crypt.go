@@ -5,10 +5,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"math/rand"
-	"time"
+	"math/big"
 )
 
 //en
@@ -63,14 +63,21 @@ func Md5(s string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-//Generating Random Verification Key
-func GetRandomString(l int) string {
-	str := "0123456789abcdefghijklmnopqrstuvwxyz"
-	bytes := []byte(str)
-	result := []byte{}
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	for i := 0; i < l; i++ {
-		result = append(result, bytes[r.Intn(len(bytes))])
+// GetRandomString preserves the verification key wire format. An empty
+// result is never a usable key.
+func GetRandomString(length int) string {
+	if length <= 0 {
+		return ""
 	}
-	return string(result)
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+	limit := big.NewInt(int64(len(alphabet)))
+	key := make([]byte, length)
+	for i := range key {
+		n, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			return ""
+		}
+		key[i] = alphabet[n.Int64()]
+	}
+	return string(key)
 }

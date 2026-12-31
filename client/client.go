@@ -34,7 +34,7 @@ type TRPClient struct {
 	once           sync.Once
 }
 
-//new client
+// new client
 func NewRPClient(svraddr string, vKey string, bridgeConnType string, proxyUrl string, cnf *config.Config, disconnectTime int) *TRPClient {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &TRPClient{
@@ -114,7 +114,7 @@ func (s *TRPClient) Start() {
 	s.handleMain()
 }
 
-//handle main connection
+// handle main connection
 func (s *TRPClient) handleMain() {
 	for {
 		flags, err := s.signal.ReadFlag()
@@ -151,36 +151,42 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 	var localConn net.PacketConn
 	var err error
 	var remoteAddress string
-	if remoteAddress, localConn, err = handleP2PUdp(localAddr, rAddr, md5Password, common.WORK_P2P_PROVIDER); err != nil {
+	if remoteAddress, localConn, err = handleP2PUdp(s.ctx, localAddr, rAddr, md5Password, common.WORK_P2P_PROVIDER); err != nil {
 		logs.Error(err)
 		return
 	}
 	l, err := kcp.ServeConn(nil, 150, 3, localConn)
 	if err != nil {
+		localConn.Close()
 		logs.Error(err)
 		return
 	}
+	defer l.Close()
+	stop := context.AfterFunc(s.ctx, func() { _ = l.Close() })
+	defer stop()
 	logs.Trace("start local p2p udp listen, local address", localConn.LocalAddr().String())
 	for {
 		udpTunnel, err := l.AcceptKCP()
 		if err != nil {
 			logs.Error(err)
-			l.Close()
 			return
 		}
 		if udpTunnel.RemoteAddr().String() == string(remoteAddress) {
 			conn.SetUdpSession(udpTunnel)
 			logs.Trace("successful connection with client ,address %s", udpTunnel.RemoteAddr().String())
 			//read link info from remote
-			conn.Accept(nps_mux.NewMux(udpTunnel, s.bridgeConnType, s.disconnectTime), func(c net.Conn) {
-				go s.handleChan(c)
-			})
+			direct := nps_mux.NewMux(udpTunnel, s.bridgeConnType, s.disconnectTime)
+			stopDirect := context.AfterFunc(s.ctx, func() { _ = direct.Close() })
+			conn.Accept(direct, s.handleChan)
+			stopDirect()
+			_ = direct.Close()
 			break
 		}
+		_ = udpTunnel.Close()
 	}
 }
 
-//pmux tunnel
+// pmux tunnel
 func (s *TRPClient) newChan() {
 	defer s.Close()
 	tunnel, err := NewConn(s.bridgeConnType, s.vKey, s.svrAddr, common.WORK_CHAN, s.proxyUrl)

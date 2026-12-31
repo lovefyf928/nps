@@ -197,11 +197,9 @@ func copyStaticFile(srcPath, bin string) string {
 		if err := CopyDir(filepath.Join(srcPath, "web", "views"), filepath.Join(path, "web", "views")); err != nil {
 			log.Fatalln(err)
 		}
-		chMod(filepath.Join(path, "web", "views"), 0766)
 		if err := CopyDir(filepath.Join(srcPath, "web", "static"), filepath.Join(path, "web", "static")); err != nil {
 			log.Fatalln(err)
 		}
-		chMod(filepath.Join(path, "web", "static"), 0766)
 	}
 	binPath, _ := filepath.Abs(os.Args[0])
 	if !common.IsWindows() {
@@ -239,15 +237,9 @@ func InstallNpc() {
 
 func InstallNps() string {
 	path := common.GetInstallPath()
-	if common.FileExists(path) {
-		MkidrDirAll(path, "web/static", "web/views")
-	} else {
-		MkidrDirAll(path, "conf", "web/static", "web/views")
-		// not copy config if the config file is exist
-		if err := CopyDir(filepath.Join(common.GetAppPath(), "conf"), filepath.Join(path, "conf")); err != nil {
-			log.Fatalln(err)
-		}
-		chMod(filepath.Join(path, "conf"), 0766)
+	MkidrDirAll(path, "web/static", "web/views")
+	if err := installConfig(filepath.Join(common.GetAppPath(), "conf"), filepath.Join(path, "conf")); err != nil {
+		log.Fatalln(err)
 	}
 	binPath := copyStaticFile(common.GetAppPath(), "nps")
 	log.Println("install ok!")
@@ -262,7 +254,6 @@ anywhere!`)
 nps.exe start|stop|restart|uninstall|update or nps-update.exe update
 now!`)
 	}
-	chMod(common.GetLogPath(), 0777)
 	return binPath
 }
 func MkidrDirAll(path string, v ...string) {
@@ -273,87 +264,106 @@ func MkidrDirAll(path string, v ...string) {
 	}
 }
 
-func CopyDir(srcPath string, destPath string) error {
-	//检测目录正确性
-	if srcInfo, err := os.Stat(srcPath); err != nil {
-		fmt.Println(err.Error())
-		return err
-	} else {
-		if !srcInfo.IsDir() {
-			e := errors.New("SrcPath is not the right directory!")
-			return e
-		}
-	}
-	if destInfo, err := os.Stat(destPath); err != nil {
-		return err
-	} else {
-		if !destInfo.IsDir() {
-			e := errors.New("DestInfo is not the right directory!")
-			return e
-		}
-	}
-	err := filepath.Walk(srcPath, func(path string, f os.FileInfo, err error) error {
-		if f == nil {
-			return err
-		}
-		if !f.IsDir() {
-			destNewPath := strings.Replace(path, srcPath, destPath, -1)
-			log.Println("copy file ::" + path + " to " + destNewPath)
-			copyFile(path, destNewPath)
-			if !common.IsWindows() {
-				chMod(destNewPath, 0766)
-			}
+// Never overlay the configuration of an existing installation. Prepare all
+// files in a private directory first so a failed copy can be retried.
+func installConfig(src, dest string) error {
+	if info, err := os.Lstat(dest); err == nil {
+		if !info.IsDir() {
+			return errors.New("configuration destination is not a directory")
 		}
 		return nil
-	})
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".nps-conf-")
+	if err != nil {
+		return err
+	}
+	if err = copyTree(src, tmp, 0700, 0600); err == nil {
+		err = os.Rename(tmp, dest)
+	}
+	if err != nil {
+		_ = os.RemoveAll(tmp)
+	}
 	return err
 }
 
-//生成目录并拷贝文件
+func CopyDir(src, dest string) error {
+	return copyTree(src, dest, 0755, 0644)
+}
+
+func copyTree(src, dest string, dirMode, fileMode os.FileMode) error {
+	root, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !root.IsDir() {
+		return errors.New("source is not a directory")
+	}
+	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(dest, rel)
+		if entry.IsDir() {
+			if err := os.Mkdir(out, dirMode); err != nil && !os.IsExist(err) {
+				return err
+			}
+			if info, err := os.Lstat(out); err != nil || !info.IsDir() {
+				return fmt.Errorf("not a directory: %s", out)
+			}
+			if !common.IsWindows() {
+				return os.Chmod(out, dirMode)
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("expected a regular file: %s", path)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if err := common.WritePrivateFile(out, func(w io.Writer) error {
+			_, err := io.Copy(w, file)
+			return err
+		}); err != nil {
+			return err
+		}
+		if !common.IsWindows() {
+			return os.Chmod(out, fileMode)
+		}
+		return nil
+	})
+}
+
 func copyFile(src, dest string) (w int64, err error) {
 	srcFile, err := os.Open(src)
 	if err != nil {
 		return
 	}
 	defer srcFile.Close()
-	//分割path目录
-	destSplitPathDirs := strings.Split(dest, string(filepath.Separator))
-
-	//检测时候存在目录
-	destSplitPath := ""
-	for index, dir := range destSplitPathDirs {
-		if index < len(destSplitPathDirs)-1 {
-			destSplitPath = destSplitPath + dir + string(filepath.Separator)
-			b, _ := pathExists(destSplitPath)
-			if b == false {
-				log.Println("mkdir:" + destSplitPath)
-				//创建目录
-				err := os.Mkdir(destSplitPath, os.ModePerm)
-				if err != nil {
-					log.Fatalln(err)
-				}
-			}
-		}
+	if err = os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return 0, err
 	}
-	dstFile, err := os.Create(dest)
+	info, err := srcFile.Stat()
 	if err != nil {
-		return
+		return 0, err
 	}
-	defer dstFile.Close()
-
-	return io.Copy(dstFile, srcFile)
-}
-
-//检测文件夹路径时候存在
-func pathExists(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
+	if existing, statErr := os.Stat(dest); statErr == nil && os.SameFile(info, existing) {
+		return info.Size(), nil
 	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, err
+	err = common.WritePrivateFile(dest, func(target io.Writer) error {
+		var copyErr error
+		w, copyErr = io.Copy(target, srcFile)
+		return copyErr
+	})
+	return w, err
 }
 
 func chMod(name string, mode os.FileMode) {

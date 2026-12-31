@@ -102,6 +102,10 @@ func (s *Conn) GetShortLenContent() (b []byte, err error) {
 }
 
 func (s *Conn) GetShortContent(l int) (b []byte, err error) {
+	// The full status listing can exceed a normal 32 KiB control message.
+	if l < 0 || l > 32<<20 {
+		return nil, errors.New("invalid content length")
+	}
 	buf := make([]byte, l)
 	_, err = io.ReadFull(s, buf)
 	return buf, err
@@ -166,8 +170,7 @@ func (s *Conn) SetReadDeadlineBySecond(t time.Duration) {
 
 //get link info from conn
 func (s *Conn) GetLinkInfo() (lk *Link, err error) {
-	err = s.getInfo(&lk)
-	return
+	return readInfo[Link](s)
 }
 
 //send info for link
@@ -197,7 +200,12 @@ func (s *Conn) GetHealthInfo() (info string, status bool, err error) {
 
 //get task info
 func (s *Conn) GetHostInfo() (h *file.Host, err error) {
-	err = s.getInfo(&h)
+	if h, err = readInfo[file.Host](s); err != nil {
+		return nil, err
+	}
+	if h.Target == nil {
+		return nil, errors.New("missing host target")
+	}
 	h.Id = int(file.GetDb().JsonDb.GetHostId())
 	h.Flow = new(file.Flow)
 	h.NoStore = true
@@ -206,7 +214,14 @@ func (s *Conn) GetHostInfo() (h *file.Host, err error) {
 
 //get task info
 func (s *Conn) GetConfigInfo() (c *file.Client, err error) {
-	err = s.getInfo(&c)
+	if c, err = readInfo[file.Client](s); err != nil {
+		return nil, err
+	}
+	// Temporary identities and their fixed-width keys are assigned by the server.
+	c.Id, c.VerifyKey, c.NowConn, c.Rate = 0, "", 0, nil
+	if c.Cnf == nil {
+		c.Cnf = new(file.Config)
+	}
 	c.NoStore = true
 	c.Status = true
 	if c.Flow == nil {
@@ -218,7 +233,12 @@ func (s *Conn) GetConfigInfo() (c *file.Client, err error) {
 
 //get task info
 func (s *Conn) GetTaskInfo() (t *file.Tunnel, err error) {
-	err = s.getInfo(&t)
+	if t, err = readInfo[file.Tunnel](s); err != nil {
+		return nil, err
+	}
+	if t.Target == nil {
+		return nil, errors.New("missing task target")
+	}
 	t.Id = int(file.GetDb().JsonDb.GetTaskId())
 	t.NoStore = true
 	t.Flow = new(file.Flow)
@@ -252,19 +272,23 @@ func makeFrame(flag string, payload []byte) []byte {
 	return b
 }
 
-//get task info
-func (s *Conn) getInfo(t interface{}) (err error) {
-	var l int
+// Only return a complete, non-null object. A decoder can partially populate
+// its destination before reporting a type error.
+func readInfo[T any](s *Conn) (*T, error) {
+	l, err := s.GetLen()
+	if err != nil {
+		return nil, err
+	}
 	buf := common.BufPoolMax.Get().([]byte)
 	defer common.PutBufPoolMax(buf)
-	if l, err = s.GetLen(); err != nil {
-		return
-	} else if _, err = s.ReadLen(l, buf); err != nil {
-		return
-	} else {
-		json.Unmarshal(buf[:l], &t)
+	if _, err = s.ReadLen(l, buf); err != nil {
+		return nil, err
 	}
-	return
+	var value *T
+	if err := json.Unmarshal(buf[:l], &value); err != nil || value == nil {
+		return nil, errors.New("invalid control message")
+	}
+	return value, nil
 }
 
 //close

@@ -2,6 +2,8 @@ package common
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +12,24 @@ import (
 
 	"github.com/astaxie/beego/logs"
 )
+
+func TestPrivateServiceLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "service", "nps.log")
+	logs.Reset()
+	defer logs.Reset()
+	if err := SetFileLogger(path); err != nil {
+		t.Fatal(err)
+	}
+	for name, expected := range map[string]os.FileMode{path: 0600, filepath.Dir(path): 0700} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !IsWindows() && info.Mode().Perm() != expected {
+			t.Errorf("got %o for %s, want %o", info.Mode().Perm(), name, expected)
+		}
+	}
+}
 
 func TestTraceLevel(t *testing.T) {
 	level := logs.GetBeeLogger().GetLevel()

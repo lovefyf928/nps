@@ -19,14 +19,7 @@ func (s *ClientController) List() {
 		return
 	}
 	start, length := s.GetAjaxParams()
-	clientIdSession := s.GetSession("clientId")
-	var clientId int
-	if clientIdSession == nil {
-		clientId = 0
-	} else {
-		clientId = clientIdSession.(int)
-	}
-	list, cnt := server.GetClientList(start, length, s.getEscapeString("search"), s.getEscapeString("sort"), s.getEscapeString("order"), clientId)
+	list, cnt := server.GetClientList(start, length, s.getEscapeString("search"), s.getEscapeString("sort"), s.getEscapeString("order"), s.clientID)
 	cmd := make(map[string]interface{})
 	ip := s.Ctx.Request.Host
 	cmd["ip"] = common.GetIpByAddr(ip)
@@ -35,42 +28,42 @@ func (s *ClientController) List() {
 	s.AjaxTable(list, cnt, cnt, cmd)
 }
 
-//添加客户端
+// 添加客户端
 func (s *ClientController) Add() {
 	if s.Ctx.Request.Method == "GET" {
 		s.Data["menu"] = "client"
 		s.SetInfo("add client")
 		s.display()
 	} else {
-		t := &file.Client{
-			VerifyKey: s.getEscapeString("vkey"),
-			Id:        int(file.GetDb().JsonDb.GetClientId()),
-			Status:    true,
-			Remark:    s.getEscapeString("remark"),
-			Cnf: &file.Config{
-				U:        s.getEscapeString("u"),
-				P:        s.getEscapeString("p"),
-				Compress: common.GetBoolByStr(s.getEscapeString("compress")),
-				Crypt:    s.GetBoolNoErr("crypt"),
-			},
-			ConfigConnAllow: s.GetBoolNoErr("config_conn_allow"),
-			RateLimit:       s.GetIntNoErr("rate_limit"),
-			MaxConn:         s.GetIntNoErr("max_conn"),
-			WebUserName:     s.getEscapeString("web_username"),
-			WebPassword:     s.getEscapeString("web_password"),
-			MaxTunnelNum:    s.GetIntNoErr("max_tunnel"),
-			Flow: &file.Flow{
-				ExportFlow: 0,
-				InletFlow:  0,
-				FlowLimit:  int64(s.GetIntNoErr("flow_limit")),
-			},
-		}
+		t := s.clientFromForm()
 		if err := file.GetDb().NewClient(t); err != nil {
 			s.AjaxErr(err.Error())
 		}
 		s.AjaxOk("add success")
 	}
 }
+
+func (s *ClientController) clientFromForm() *file.Client {
+	return &file.Client{
+		VerifyKey: s.getEscapeString("vkey"),
+		Status:    true,
+		Remark:    s.getEscapeString("remark"),
+		Cnf: &file.Config{
+			U:        s.getEscapeString("u"),
+			P:        s.getEscapeString("p"),
+			Compress: common.GetBoolByStr(s.getEscapeString("compress")),
+			Crypt:    s.GetBoolNoErr("crypt"),
+		},
+		ConfigConnAllow: s.GetBoolNoErr("config_conn_allow"),
+		RateLimit:       s.GetIntNoErr("rate_limit"),
+		MaxConn:         s.GetIntNoErr("max_conn"),
+		WebUserName:     s.getEscapeString("web_username"),
+		WebPassword:     s.getEscapeString("web_password"),
+		MaxTunnelNum:    s.GetIntNoErr("max_tunnel"),
+		Flow:            &file.Flow{FlowLimit: int64(s.GetIntNoErr("flow_limit"))},
+	}
+}
+
 func (s *ClientController) GetClient() {
 	if s.Ctx.Request.Method == "POST" {
 		id := s.GetIntNoErr("id")
@@ -86,7 +79,7 @@ func (s *ClientController) GetClient() {
 	}
 }
 
-//修改客户端
+// 修改客户端
 func (s *ClientController) Edit() {
 	id := s.GetIntNoErr("id")
 	if s.Ctx.Request.Method == "GET" {
@@ -99,71 +92,36 @@ func (s *ClientController) Edit() {
 		s.SetInfo("edit client")
 		s.display()
 	} else {
-		if c, err := file.GetDb().GetClient(id); err != nil {
-			s.error()
-			s.AjaxErr("client ID not found")
+		next := s.clientFromForm()
+		allowRename, _ := beego.AppConfig.Bool("allow_user_change_username")
+		if (s.admin || allowRename) && next.WebUserName != "" && next.WebUserName == beego.AppConfig.String("web_username") {
+			s.AjaxErr("web login username duplicate, please reset")
 			return
-		} else {
-			if s.getEscapeString("web_username") != "" {
-				if s.getEscapeString("web_username") == beego.AppConfig.String("web_username") || !file.GetDb().VerifyUserName(s.getEscapeString("web_username"), c.Id) {
-					s.AjaxErr("web login username duplicate, please reset")
-					return
-				}
-			}
-			admin := s.GetSession("isAdmin").(bool)
-			if admin {
-				if !file.GetDb().VerifyVkey(s.getEscapeString("vkey"), c.Id) {
-					s.AjaxErr("Vkey duplicate, please reset")
-					return
-				}
-			}
-			c.Lock()
-			if admin {
-				if err := c.SetRateLimit(s.GetIntNoErr("rate_limit")); err != nil {
-					c.Unlock()
-					s.AjaxErr(err.Error())
-					return
-				}
-				c.VerifyKey = s.getEscapeString("vkey")
-				c.Flow.SetLimit(int64(s.GetIntNoErr("flow_limit")))
-				c.MaxConn = s.GetIntNoErr("max_conn")
-				c.MaxTunnelNum = s.GetIntNoErr("max_tunnel")
-			}
-			c.Remark = s.getEscapeString("remark")
-			c.Cnf.U = s.getEscapeString("u")
-			c.Cnf.P = s.getEscapeString("p")
-			c.Cnf.Compress = common.GetBoolByStr(s.getEscapeString("compress"))
-			c.Cnf.Crypt = s.GetBoolNoErr("crypt")
-			b, err := beego.AppConfig.Bool("allow_user_change_username")
-			if admin || (err == nil && b) {
-				c.WebUserName = s.getEscapeString("web_username")
-			}
-			c.WebPassword = s.getEscapeString("web_password")
-			c.ConfigConnAllow = s.GetBoolNoErr("config_conn_allow")
-			c.Unlock()
-			file.GetDb().JsonDb.StoreClientsToJsonFile()
+		}
+		if err := file.GetDb().EditClient(id, next, s.admin, allowRename); err != nil {
+			s.AjaxErr(err.Error())
+			return
 		}
 		s.AjaxOk("save success")
 	}
 }
 
-//更改状态
+// 更改状态
 func (s *ClientController) ChangeStatus() {
 	id := s.GetIntNoErr("id")
-	if client, err := file.GetDb().GetClient(id); err == nil {
-		enabled := s.GetBoolNoErr("status")
-		client.Lock()
-		client.Status = enabled
-		client.Unlock()
-		if !enabled {
-			server.DelClientConnect(client.Id)
-		}
-		s.AjaxOk("modified success")
+	enabled := s.GetBoolNoErr("status")
+	err := file.GetDb().SetClientStatus(id, enabled)
+	if !enabled {
+		server.DelClientConnect(id)
 	}
-	s.AjaxErr("modified fail")
+	if err != nil {
+		s.AjaxErr(err.Error())
+		return
+	}
+	s.AjaxOk("modified success")
 }
 
-//删除客户端
+// 删除客户端
 func (s *ClientController) Del() {
 	id := s.GetIntNoErr("id")
 	if err := file.GetDb().DelClient(id); err != nil {

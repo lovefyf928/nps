@@ -31,7 +31,9 @@ func InitFromCsv() {
 	//Add a public password
 	if vkey := beego.AppConfig.String("public_vkey"); vkey != "" {
 		c := file.NewClient(vkey, true, true)
-		file.GetDb().NewClient(c)
+		if err := file.GetDb().NewClient(c); err != nil {
+			logs.Error("Could not register the shared configuration key: %v", err)
+		}
 	}
 	//Initialize services in server-side files
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
@@ -59,15 +61,16 @@ func DealBridgeTask() {
 			}
 		case s := <-Bridge.SecretChan:
 			logs.Trace("New secret connection, addr", s.Conn.Conn.RemoteAddr())
+			// P2P visitors also use the secret relay when direct transfer is unavailable.
 			if t := file.GetDb().GetTaskByMd5Password(s.Password); t != nil {
 				if t.Enabled() {
 					go proxy.NewBaseServer(Bridge, t).DealClient(s.Conn, t.Client, t.Target.TargetStr, nil, common.CONN_TCP, nil, t.Flow, t.Target.LocalProxy)
 				} else {
 					s.Conn.Close()
-					logs.Trace("This key %s cannot be processed,status is close", s.Password)
+					logs.Trace("Secret connection rejected: task is disabled")
 				}
 			} else {
-				logs.Trace("This key %s cannot be processed", s.Password)
+				logs.Trace("Secret connection rejected")
 				s.Conn.Close()
 			}
 		}
@@ -77,6 +80,7 @@ func DealBridgeTask() {
 // start a new server
 func StartNewServer(bridgePort int, cnf *file.Tunnel, bridgeType string, bridgeDisconnect int) {
 	Bridge = bridge.NewTunnel(bridgePort, bridgeType, common.GetBoolByStr(beego.AppConfig.String("ip_limit")), &RunList, bridgeDisconnect)
+	Bridge.StartTask = AddTask
 	go func() {
 		if err := Bridge.StartTunnel(); err != nil {
 			logs.Error("start server bridge error", err)
