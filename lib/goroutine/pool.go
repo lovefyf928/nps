@@ -1,76 +1,39 @@
 package goroutine
 
 import (
+	"io"
+	"sync"
+
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/file"
-	"github.com/panjf2000/ants/v2"
-	"io"
-	"net"
-	"sync"
 )
 
-type connGroup struct {
-	src io.ReadWriteCloser
-	dst io.ReadWriteCloser
-	wg  *sync.WaitGroup
-	n   *int64
-}
+// Preserve the previous bound on active relays without nesting worker pools.
+var relaySlots = make(chan struct{}, 100000)
 
-func newConnGroup(dst, src io.ReadWriteCloser, wg *sync.WaitGroup, n *int64) connGroup {
-	return connGroup{
-		src: src,
-		dst: dst,
-		wg:  wg,
-		n:   n,
+// CopyConns uses the caller for one direction and one worker for the other.
+// Closing either stream unblocks the other copy. Collect the byte counts only
+// once both copies have finished.
+func CopyConns(tunnel, peer io.ReadWriteCloser, flow *file.Flow) {
+	relaySlots <- struct{}{}
+	defer func() { <-relaySlots }()
+	var once sync.Once
+	closeBoth := func() {
+		tunnel.Close()
+		peer.Close()
 	}
-}
-
-func copyConnGroup(group interface{}) {
-	cg, ok := group.(connGroup)
-	if !ok {
-		return
-	}
-	var err error
-	*cg.n, err = common.CopyBuffer(cg.dst, cg.src)
-	if err != nil {
-		cg.src.Close()
-		cg.dst.Close()
-		//logs.Warn("close npc by copy from nps", err, c.connId)
-	}
-	cg.wg.Done()
-}
-
-type Conns struct {
-	conn1 io.ReadWriteCloser // mux connection
-	conn2 net.Conn           // outside connection
-	flow  *file.Flow
-	wg    *sync.WaitGroup
-}
-
-func NewConns(c1 io.ReadWriteCloser, c2 net.Conn, flow *file.Flow, wg *sync.WaitGroup) Conns {
-	return Conns{
-		conn1: c1,
-		conn2: c2,
-		flow:  flow,
-		wg:    wg,
-	}
-}
-
-func copyConns(group interface{}) {
-	conns := group.(Conns)
-	wg := new(sync.WaitGroup)
-	wg.Add(2)
-	var in, out int64
-	_ = connCopyPool.Invoke(newConnGroup(conns.conn1, conns.conn2, wg, &in))
-	// outside to mux : incoming
-	_ = connCopyPool.Invoke(newConnGroup(conns.conn2, conns.conn1, wg, &out))
-	// mux to outside : outgoing
+	var wg sync.WaitGroup
+	var in int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		in, _ = common.CopyBuffer(tunnel, peer)
+		once.Do(closeBoth)
+	}()
+	out, _ := common.CopyBuffer(peer, tunnel)
+	once.Do(closeBoth)
 	wg.Wait()
-	if conns.flow != nil {
-		conns.flow.Add(in, out)
+	if flow != nil {
+		flow.Add(in, out)
 	}
-	conns.wg.Done()
 }
-
-var connCopyPool, _ = ants.NewPoolWithFunc(200000, copyConnGroup, ants.WithNonblocking(false))
-var CopyConnsPool, _ = ants.NewPoolWithFunc(100000, copyConns, ants.WithNonblocking(false))

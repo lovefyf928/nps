@@ -3,42 +3,44 @@ package pmux
 import (
 	"errors"
 	"net"
+	"sync"
 )
 
+var errClosed = errors.New("the mux has closed")
+
 type PortListener struct {
-	net.Listener
-	connCh  chan *PortConn
-	addr    net.Addr
-	isClose bool
+	connCh chan *PortConn
+	addr   net.Addr
+	parent <-chan struct{}
+	done   chan struct{}
+	once   sync.Once
 }
 
 func NewPortListener(connCh chan *PortConn, addr net.Addr) *PortListener {
-	return &PortListener{
-		connCh: connCh,
-		addr:   addr,
-	}
+	return &PortListener{connCh: connCh, addr: addr, done: make(chan struct{})}
 }
 
-func (pListener *PortListener) Accept() (net.Conn, error) {
-	if pListener.isClose {
-		return nil, errors.New("the listener has closed")
+func (l *PortListener) Accept() (net.Conn, error) {
+	select {
+	case <-l.parent:
+	case <-l.done:
+	case c := <-l.connCh:
+		if c != nil {
+			select {
+			case <-l.parent:
+			case <-l.done:
+			default:
+				return c, nil
+			}
+			c.Close()
+		}
 	}
-	conn := <-pListener.connCh
-	if conn != nil {
-		return conn, nil
-	}
-	return nil, errors.New("the listener has closed")
+	return nil, errClosed
 }
 
-func (pListener *PortListener) Close() error {
-	//close
-	if pListener.isClose {
-		return errors.New("the listener has closed")
-	}
-	pListener.isClose = true
+func (l *PortListener) Close() error {
+	l.once.Do(func() { close(l.done) })
 	return nil
 }
 
-func (pListener *PortListener) Addr() net.Addr {
-	return pListener.addr
-}
+func (l *PortListener) Addr() net.Addr { return l.addr }

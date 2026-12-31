@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"ehang.io/nps/lib/common"
-	"ehang.io/nps/lib/rate"
 )
 
 func NewJsonDb(runPath string) *JsonDb {
@@ -26,7 +25,8 @@ func NewJsonDb(runPath string) *JsonDb {
 type JsonDb struct {
 	Tasks            sync.Map
 	Hosts            sync.Map
-	HostsTmp         sync.Map
+	hostMu           sync.Mutex
+	routes           atomic.Value // *hostIndex, published after a complete rebuild
 	Clients          sync.Map
 	RunPath          string
 	ClientIncreaseId int32  //client increased id
@@ -60,12 +60,11 @@ func (s *JsonDb) LoadClientFromJsonFile() {
 		if json.Unmarshal([]byte(v), &post) != nil {
 			return
 		}
-		if post.RateLimit > 0 {
-			post.Rate = rate.NewRate(int64(post.RateLimit * 1024))
-		} else {
-			post.Rate = rate.NewRate(int64(2 << 23))
+		post.Rate = nil // never reuse a serialized speed sample as a limiter
+		if err := post.SetRateLimit(post.RateLimit); err != nil {
+			logs.Error("client %d: %v", post.Id, err)
+			post.Status = false
 		}
-		post.Rate.Start()
 		post.NowConn = 0
 		s.Clients.Store(post.Id, post)
 		if post.Id > int(s.ClientIncreaseId) {
@@ -75,6 +74,9 @@ func (s *JsonDb) LoadClientFromJsonFile() {
 }
 
 func (s *JsonDb) LoadHostFromJsonFile() {
+	s.hostMu.Lock()
+	defer s.hostMu.Unlock()
+	defer s.routes.Store((*hostIndex)(nil))
 	loadSyncMapFromFile(s.HostFilePath, func(v string) {
 		var err error
 		post := new(Host)
@@ -83,6 +85,9 @@ func (s *JsonDb) LoadHostFromJsonFile() {
 		}
 		if post.Client, err = s.GetClient(post.Client.Id); err != nil {
 			return
+		}
+		if post.Location == "" {
+			post.Location = "/"
 		}
 		s.Hosts.Store(post.Id, post)
 		if post.Id > int(s.HostIncreaseId) {
@@ -104,7 +109,7 @@ var hostLock sync.Mutex
 
 func (s *JsonDb) StoreHostToJsonFile() {
 	hostLock.Lock()
-	storeSyncMapToFile(s.Hosts, s.HostFilePath)
+	storeSyncMapToFile(&s.Hosts, s.HostFilePath)
 	hostLock.Unlock()
 }
 
@@ -112,7 +117,7 @@ var taskLock sync.Mutex
 
 func (s *JsonDb) StoreTasksToJsonFile() {
 	taskLock.Lock()
-	storeSyncMapToFile(s.Tasks, s.TaskFilePath)
+	storeSyncMapToFile(&s.Tasks, s.TaskFilePath)
 	taskLock.Unlock()
 }
 
@@ -120,7 +125,7 @@ var clientLock sync.Mutex
 
 func (s *JsonDb) StoreClientsToJsonFile() {
 	clientLock.Lock()
-	storeSyncMapToFile(s.Clients, s.ClientFilePath)
+	storeSyncMapToFile(&s.Clients, s.ClientFilePath)
 	clientLock.Unlock()
 }
 
@@ -146,7 +151,7 @@ func loadSyncMapFromFile(filePath string, f func(value string)) {
 	}
 }
 
-func storeSyncMapToFile(m sync.Map, filePath string) {
+func storeSyncMapToFile(m *sync.Map, filePath string) {
 	file, err := os.Create(filePath + ".tmp")
 	// first create a temporary file to store
 	if err != nil {

@@ -3,23 +3,20 @@ package conn
 import (
 	"bufio"
 	"bytes"
-	"ehang.io/nps/lib/goroutine"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"github.com/astaxie/beego/logs"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/crypt"
 	"ehang.io/nps/lib/file"
+	"ehang.io/nps/lib/goroutine"
 	"ehang.io/nps/lib/pmux"
 	"ehang.io/nps/lib/rate"
 	"github.com/xtaci/kcp-go"
@@ -39,18 +36,31 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 	var rd int
 	for {
 		rd, err = s.Read(buf[n:])
-		if err != nil {
+		if rd == 0 {
+			if err == nil {
+				err = io.ErrNoProgress
+			}
 			return
 		}
 		n += rd
 		if n < 4 {
+			if err != nil {
+				return
+			}
 			continue
 		}
-		if string(buf[n-4:n]) == "\r\n\r\n" {
+		start := n - rd - 3
+		if start < 0 {
+			start = 0
+		}
+		if bytes.Contains(buf[start:n], []byte("\r\n\r\n")) {
+			return n, nil
+		}
+		if err != nil {
 			return
 		}
 		// buf is full, can't contain the request
-		if n == cap(buf) {
+		if n == len(buf) {
 			err = io.ErrUnexpectedEOF
 			return
 		}
@@ -59,34 +69,22 @@ func (s *Conn) readRequest(buf []byte) (n int, err error) {
 
 //get host 、connection type、method...from connection
 func (s *Conn) GetHost() (method, address string, rb []byte, err error, r *http.Request) {
-	var b [32 * 1024]byte
+	buf := common.CopyBuff.Get()
+	defer common.CopyBuff.Put(buf)
 	var n int
-	if n, err = s.readRequest(b[:]); err != nil {
+	if n, err = s.readRequest(buf); err != nil {
 		return
 	}
-	rb = b[:n]
-	r, err = http.ReadRequest(bufio.NewReader(bytes.NewReader(rb)))
+	// Only the bytes actually read belong to this tunnel. In particular,
+	// keep coalesced data and the request body alive after returning buf.
+	rb = append([]byte(nil), buf[:n]...)
+	r, err = http.ReadRequest(bufio.NewReaderSize(bytes.NewReader(rb), 512))
 	if err != nil {
 		return
 	}
-	hostPortURL, err := url.Parse(r.Host)
-	if err != nil {
-		address = r.Host
-		err = nil
-		return
-	}
-	if hostPortURL.Opaque == "443" {
-		if strings.Index(r.Host, ":") == -1 {
-			address = r.Host + ":443"
-		} else {
-			address = r.Host
-		}
-	} else {
-		if strings.Index(r.Host, ":") == -1 {
-			address = r.Host + ":80"
-		} else {
-			address = r.Host
-		}
+	method, address = r.Method, r.Host
+	if !strings.Contains(address, ":") || strings.HasSuffix(address, "]") {
+		address += ":80"
 	}
 	return
 }
@@ -105,7 +103,8 @@ func (s *Conn) GetShortLenContent() (b []byte, err error) {
 
 func (s *Conn) GetShortContent(l int) (b []byte, err error) {
 	buf := make([]byte, l)
-	return buf, binary.Read(s, binary.LittleEndian, &buf)
+	_, err = io.ReadFull(s, buf)
+	return buf, err
 }
 
 //读取指定长度内容
@@ -120,23 +119,22 @@ func (s *Conn) ReadLen(cLen int, buf []byte) (int, error) {
 }
 
 func (s *Conn) GetLen() (int, error) {
-	var l int32
-	err := binary.Read(s, binary.LittleEndian, &l)
-	return int(l), err
-}
-
-func (s *Conn) WriteLenContent(buf []byte) (err error) {
-	var b []byte
-	if b, err = GetLenBytes(buf); err != nil {
-		return
+	var buf [4]byte
+	if _, err := io.ReadFull(s, buf[:]); err != nil {
+		return 0, err
 	}
-	return binary.Write(s.Conn, binary.LittleEndian, b)
+	return int(int32(binary.LittleEndian.Uint32(buf[:]))), nil
 }
 
-//read flag
+func (s *Conn) WriteLenContent(buf []byte) error {
+	_, err := s.writeFrame("", buf)
+	return err
+}
+
 func (s *Conn) ReadFlag() (string, error) {
-	buf := make([]byte, 4)
-	return string(buf), binary.Read(s, binary.LittleEndian, &buf)
+	var buf [4]byte
+	_, err := io.ReadFull(s, buf[:])
+	return string(buf[:]), err
 }
 
 //set alive
@@ -229,28 +227,29 @@ func (s *Conn) GetTaskInfo() (t *file.Tunnel, err error) {
 
 //send  info
 func (s *Conn) SendInfo(t interface{}, flag string) (int, error) {
-	/*
-		The task info is formed as follows:
-		+----+-----+---------+
-		|type| len | content |
-		+----+---------------+
-		| 4  |  4  |   ...   |
-		+----+---------------+
-	*/
-	raw := bytes.NewBuffer([]byte{})
-	if flag != "" {
-		binary.Write(raw, binary.LittleEndian, []byte(flag))
-	}
 	b, err := json.Marshal(t)
 	if err != nil {
 		return 0, err
 	}
-	lenBytes, err := GetLenBytes(b)
-	if err != nil {
-		return 0, err
+	return s.writeFrame(flag, b)
+}
+
+func (s *Conn) writeFrame(flag string, payload []byte) (int, error) {
+	b := makeFrame(flag, payload)
+	n, err := s.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
 	}
-	binary.Write(raw, binary.LittleEndian, lenBytes)
-	return s.Write(raw.Bytes())
+	return n, err
+}
+
+// Keep the wire format: optional flag, little-endian int32 size, payload.
+func makeFrame(flag string, payload []byte) []byte {
+	b := make([]byte, len(flag)+4+len(payload))
+	copy(b, flag)
+	binary.LittleEndian.PutUint32(b[len(flag):], uint32(len(payload)))
+	copy(b[len(flag)+4:], payload)
+	return b
 }
 
 //get task info
@@ -348,16 +347,8 @@ func (s *Conn) SetReadDeadline(t time.Time) error {
 }
 
 //get the assembled amount data(len 4 and content)
-func GetLenBytes(buf []byte) (b []byte, err error) {
-	raw := bytes.NewBuffer([]byte{})
-	if err = binary.Write(raw, binary.LittleEndian, int32(len(buf))); err != nil {
-		return
-	}
-	if err = binary.Write(raw, binary.LittleEndian, buf); err != nil {
-		return
-	}
-	b = raw.Bytes()
-	return
+func GetLenBytes(buf []byte) ([]byte, error) {
+	return makeFrame("", buf), nil
 }
 
 //udp connection setting
@@ -374,33 +365,15 @@ func SetUdpSession(sess *kcp.UDPSession) {
 
 //conn1 mux conn
 func CopyWaitGroup(conn1, conn2 net.Conn, crypt bool, snappy bool, rate *rate.Rate, flow *file.Flow, isServer bool, rb []byte) {
-	//var in, out int64
-	//var wg sync.WaitGroup
-	connHandle := GetConn(conn1, crypt, snappy, rate, isServer)
-	if rb != nil {
-		connHandle.Write(rb)
+	tunnel := GetConn(conn1, crypt, snappy, rate, isServer)
+	if len(rb) > 0 {
+		if n, err := tunnel.Write(rb); err != nil || n != len(rb) {
+			tunnel.Close()
+			conn2.Close()
+			return
+		}
 	}
-	//go func(in *int64) {
-	//	wg.Add(1)
-	//	*in, _ = common.CopyBuffer(connHandle, conn2)
-	//	connHandle.Close()
-	//	conn2.Close()
-	//	wg.Done()
-	//}(&in)
-	//out, _ = common.CopyBuffer(conn2, connHandle)
-	//connHandle.Close()
-	//conn2.Close()
-	//wg.Wait()
-	//if flow != nil {
-	//	flow.Add(in, out)
-	//}
-	wg := new(sync.WaitGroup)
-	wg.Add(1)
-	err := goroutine.CopyConnsPool.Invoke(goroutine.NewConns(connHandle, conn2, flow, wg))
-	wg.Wait()
-	if err != nil {
-		logs.Error(err)
-	}
+	goroutine.CopyConns(tunnel, conn2, flow)
 }
 
 //get crypt or snappy conn

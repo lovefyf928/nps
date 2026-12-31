@@ -1,11 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
-	"strconv"
 
 	"ehang.io/nps/bridge"
 	"ehang.io/nps/lib/common"
@@ -17,9 +17,8 @@ import (
 )
 
 type TunnelModeServer struct {
-	BaseServer
-	process  process
-	listener net.Listener
+	tcpTask
+	process process
 }
 
 //tcp|http|host
@@ -32,22 +31,21 @@ func NewTunnelModeServer(process process, bridge NetBridge, task *file.Tunnel) *
 }
 
 //开始
-func (s *TunnelModeServer) Start() error {
-	return conn.NewTcpListenerAndProcess(s.task.ServerIp+":"+strconv.Itoa(s.task.Port), func(c net.Conn) {
+func (s *TunnelModeServer) Start() error { return runTask(s) }
+
+func (s *TunnelModeServer) prepare() (func() error, error) {
+	return s.bind(func(c net.Conn) {
 		if err := s.CheckFlowAndConnNum(s.task.Client); err != nil {
 			logs.Warn("client id %d, task id %d,error %s, when tcp connection", s.task.Client.Id, s.task.Id, err.Error())
 			c.Close()
 			return
 		}
-		logs.Trace("new tcp connection,local port %d,client %d,remote address %s", s.task.Port, s.task.Client.Id, c.RemoteAddr())
+		if common.TraceEnabled() {
+			logs.Trace("new tcp connection,local port %d,client %d,remote address %s", s.task.Port, s.task.Client.Id, c.RemoteAddr())
+		}
+		defer s.task.Client.AddConn()
 		s.process(conn.NewConn(c), s)
-		s.task.Client.AddConn()
-	}, &s.listener)
-}
-
-//close
-func (s *TunnelModeServer) Close() error {
-	return s.listener.Close()
+	})
 }
 
 //web管理方式
@@ -114,12 +112,15 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 		logs.Info(err)
 		return err
 	}
-	if r.Method == "CONNECT" {
-		c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		rb = nil
-	}
-	if err := s.auth(r, c, s.task.Client.Cnf.U, s.task.Client.Cnf.P); err != nil {
+	cfg := s.task.Client.Config()
+	if err := s.auth(r, c, cfg.U, cfg.P); err != nil {
 		return err
 	}
-	return s.DealClient(c, s.task.Client, addr, rb, common.CONN_TCP, nil, s.task.Flow, s.task.Target.LocalProxy)
+	var ready func()
+	if r.Method == http.MethodConnect {
+		// A client may have sent stream bytes together with the headers.
+		rb = rb[bytes.Index(rb, []byte("\r\n\r\n"))+4:]
+		ready = func() { c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")) }
+	}
+	return s.DealClient(c, s.task.Client, addr, rb, common.CONN_TCP, ready, s.task.Flow, s.task.Target.LocalProxy)
 }

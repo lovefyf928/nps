@@ -1,5 +1,4 @@
-// This module is used for port reuse
-// Distinguish client, web manager , HTTP and HTTPS according to the difference of protocol
+// Package pmux shares a TCP port between NPC, web management, HTTP and HTTPS.
 package pmux
 
 import (
@@ -7,160 +6,165 @@ import (
 	"bytes"
 	"io"
 	"net"
-	"os"
+	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ehang.io/nps/lib/common"
 	"github.com/astaxie/beego/logs"
-	"github.com/pkg/errors"
 )
 
-const (
-	HTTP_GET        = 716984
-	HTTP_POST       = 807983
-	HTTP_HEAD       = 726965
-	HTTP_PUT        = 808585
-	HTTP_DELETE     = 686976
-	HTTP_CONNECT    = 677978
-	HTTP_OPTIONS    = 798084
-	HTTP_TRACE      = 848265
-	CLIENT          = 848384
-	ACCEPT_TIME_OUT = 10
-)
+const acceptTimeout = 10 * time.Second
 
 type PortMux struct {
 	net.Listener
-	port        int
-	isClose     bool
 	managerHost string
 	clientConn  chan *PortConn
 	httpConn    chan *PortConn
 	httpsConn   chan *PortConn
 	managerConn chan *PortConn
+	done        chan struct{}
+	startOnce   sync.Once
+	closeOnce   sync.Once
 }
 
 func NewPortMux(port int, managerHost string) *PortMux {
-	pMux := &PortMux{
-		managerHost: managerHost,
-		port:        port,
-		clientConn:  make(chan *PortConn),
-		httpConn:    make(chan *PortConn),
-		httpsConn:   make(chan *PortConn),
-		managerConn: make(chan *PortConn),
-	}
-	pMux.Start()
-	return pMux
-}
-
-func (pMux *PortMux) Start() error {
-	// Port multiplexing is based on TCP only
-	tcpAddr, err := net.ResolveTCPAddr("tcp", "0.0.0.0:"+strconv.Itoa(pMux.port))
-	if err != nil {
-		return err
-	}
-	pMux.Listener, err = net.ListenTCP("tcp", tcpAddr)
+	m, err := Listen(net.JoinHostPort("0.0.0.0", strconv.Itoa(port)), managerHost)
 	if err != nil {
 		logs.Error(err)
-		os.Exit(0)
 	}
-	go func() {
-		for {
-			conn, err := pMux.Listener.Accept()
-			if err != nil {
-				logs.Warn(err)
-				//close
-				pMux.Close()
-			}
-			go pMux.process(conn)
-		}
-	}()
+	return m
+}
+
+func Listen(addr, managerHost string) (*PortMux, error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	m := &PortMux{
+		Listener: l, managerHost: managerHost,
+		clientConn: make(chan *PortConn), httpConn: make(chan *PortConn),
+		httpsConn: make(chan *PortConn), managerConn: make(chan *PortConn),
+		done: make(chan struct{}),
+	}
+	m.Start()
+	return m, nil
+}
+
+func (m *PortMux) Start() error {
+	m.startOnce.Do(func() { go m.accept() })
 	return nil
 }
 
-func (pMux *PortMux) process(conn net.Conn) {
-	// Recognition according to different signs
-	// read 3 byte
-	buf := make([]byte, 3)
-	if n, err := io.ReadFull(conn, buf); err != nil || n != 3 {
+func (m *PortMux) accept() {
+	for {
+		c, err := m.Listener.Accept()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Temporary() {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+			m.Close()
+			return
+		}
+		go m.process(c)
+	}
+}
+
+func (m *PortMux) process(c net.Conn) {
+	c.SetReadDeadline(time.Now().Add(acceptTimeout))
+	var prefix [3]byte
+	if _, err := io.ReadFull(c, prefix[:]); err != nil {
+		c.Close()
 		return
 	}
+	first := prefix[:]
 	var ch chan *PortConn
-	var rs []byte
-	var buffer bytes.Buffer
-	var readMore = false
-	switch common.BytesToNum(buf) {
-	case HTTP_CONNECT, HTTP_DELETE, HTTP_GET, HTTP_HEAD, HTTP_OPTIONS, HTTP_POST, HTTP_PUT, HTTP_TRACE: //http and manager
-		buffer.Reset()
-		r := bufio.NewReader(conn)
-		buffer.Write(buf)
-		for {
-			b, _, err := r.ReadLine()
-			if err != nil {
-				logs.Warn("read line error", err.Error())
-				conn.Close()
-				break
-			}
-			buffer.Write(b)
-			buffer.Write([]byte("\r\n"))
-			if strings.Index(string(b), "Host:") == 0 || strings.Index(string(b), "host:") == 0 {
-				// Remove host and space effects
-				str := strings.Replace(string(b), "Host:", "", -1)
-				str = strings.Replace(str, "host:", "", -1)
-				str = strings.TrimSpace(str)
-				// Determine whether it is the same as the manager domain name
-				if common.GetIpByAddr(str) == pMux.managerHost {
-					ch = pMux.managerConn
-				} else {
-					ch = pMux.httpConn
-				}
-				b, _ := r.Peek(r.Buffered())
-				buffer.Write(b)
-				rs = buffer.Bytes()
-				break
-			}
+	more := false
+	switch string(first) {
+	case common.CONN_TEST:
+		ch = m.clientConn
+	case "CON", "DEL", "GET", "HEA", "OPT", "POS", "PUT", "TRA", "PAT":
+		var host string
+		var err error
+		first, host, err = readHTTPPrefix(c, first)
+		if err != nil {
+			c.Close()
+			return
 		}
-	case CLIENT: // client connection
-		ch = pMux.clientConn
-	default: // https
-		readMore = true
-		ch = pMux.httpsConn
+		ch = m.httpConn
+		if m.managerHost != "" && common.GetIpByAddr(host) == m.managerHost {
+			ch = m.managerConn
+		}
+	default:
+		ch = m.httpsConn
+		more = true
 	}
-	if len(rs) == 0 {
-		rs = buf
-	}
-	timer := time.NewTimer(ACCEPT_TIME_OUT)
+	c.SetReadDeadline(time.Time{})
+	timer := time.NewTimer(acceptTimeout)
+	defer timer.Stop()
 	select {
+	case ch <- newPortConn(c, first, more):
+		return
 	case <-timer.C:
-	case ch <- newPortConn(conn, rs, readMore):
+	case <-m.done:
+	}
+	c.Close()
+}
+
+// Preserve the original wire bytes, including any body or pipelined requests
+// that the buffered reader already fetched. Read only up to the Host line.
+func readHTTPPrefix(c io.Reader, first []byte) ([]byte, string, error) {
+	r := bufio.NewReader(c)
+	var buf bytes.Buffer
+	buf.Write(first)
+	for {
+		start := buf.Len()
+		for {
+			part, err := r.ReadSlice('\n')
+			if buf.Len()+len(part) > http.DefaultMaxHeaderBytes {
+				return nil, "", io.ErrShortBuffer
+			}
+			buf.Write(part)
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if err != nil {
+				return nil, "", err
+			}
+			break
+		}
+		line := buf.Bytes()[start:]
+		var host string
+		if len(line) >= 5 && bytes.EqualFold(line[:5], []byte("Host:")) {
+			host = strings.TrimSpace(string(line[5:]))
+		} else if !bytes.Equal(line, []byte("\r\n")) && !bytes.Equal(line, []byte("\n")) {
+			continue
+		}
+		buffered, _ := r.Peek(r.Buffered())
+		buf.Write(buffered)
+		return buf.Bytes(), host, nil
 	}
 }
 
-func (pMux *PortMux) Close() error {
-	if pMux.isClose {
-		return errors.New("the port pmux has closed")
-	}
-	pMux.isClose = true
-	close(pMux.clientConn)
-	close(pMux.httpsConn)
-	close(pMux.httpConn)
-	close(pMux.managerConn)
-	return pMux.Listener.Close()
+func (m *PortMux) Close() (err error) {
+	m.closeOnce.Do(func() {
+		// Do not close the delivery channels while classifiers can send.
+		close(m.done)
+		err = m.Listener.Close()
+	})
+	return err
 }
 
-func (pMux *PortMux) GetClientListener() net.Listener {
-	return NewPortListener(pMux.clientConn, pMux.Listener.Addr())
+func (m *PortMux) listener(ch chan *PortConn) net.Listener {
+	l := NewPortListener(ch, m.Listener.Addr())
+	l.parent = m.done
+	return l
 }
 
-func (pMux *PortMux) GetHttpListener() net.Listener {
-	return NewPortListener(pMux.httpConn, pMux.Listener.Addr())
-}
-
-func (pMux *PortMux) GetHttpsListener() net.Listener {
-	return NewPortListener(pMux.httpsConn, pMux.Listener.Addr())
-}
-
-func (pMux *PortMux) GetManagerListener() net.Listener {
-	return NewPortListener(pMux.managerConn, pMux.Listener.Addr())
-}
+func (m *PortMux) GetClientListener() net.Listener  { return m.listener(m.clientConn) }
+func (m *PortMux) GetHttpListener() net.Listener    { return m.listener(m.httpConn) }
+func (m *PortMux) GetHttpsListener() net.Listener   { return m.listener(m.httpsConn) }
+func (m *PortMux) GetManagerListener() net.Listener { return m.listener(m.managerConn) }

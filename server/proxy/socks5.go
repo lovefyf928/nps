@@ -47,11 +47,10 @@ const (
 )
 
 type Sock5ModeServer struct {
-	BaseServer
-	listener net.Listener
+	tcpTask
 }
 
-//req
+// req
 func (s *Sock5ModeServer) handleRequest(c net.Conn) {
 	/*
 		The SOCKS request is formed as follows:
@@ -84,7 +83,7 @@ func (s *Sock5ModeServer) handleRequest(c net.Conn) {
 	}
 }
 
-//reply
+// reply
 func (s *Sock5ModeServer) sendReply(c net.Conn, rep uint8) {
 	reply := []byte{
 		5,
@@ -105,33 +104,44 @@ func (s *Sock5ModeServer) sendReply(c net.Conn, rep uint8) {
 	c.Write(reply)
 }
 
-//do conn
-func (s *Sock5ModeServer) doConnect(c net.Conn, command uint8) {
-	addrType := make([]byte, 1)
-	c.Read(addrType)
-	var host string
-	switch addrType[0] {
+// A handshake may span multiple stream reads even for a single address.
+func readSOCKSTarget(r io.Reader) (string, uint16, error) {
+	var field [1]byte
+	if _, err := io.ReadFull(r, field[:]); err != nil {
+		return "", 0, err
+	}
+	kind := field[0]
+	var size int
+	switch kind {
 	case ipV4:
-		ipv4 := make(net.IP, net.IPv4len)
-		c.Read(ipv4)
-		host = ipv4.String()
+		size = net.IPv4len
 	case ipV6:
-		ipv6 := make(net.IP, net.IPv6len)
-		c.Read(ipv6)
-		host = ipv6.String()
+		size = net.IPv6len
 	case domainName:
-		var domainLen uint8
-		binary.Read(c, binary.BigEndian, &domainLen)
-		domain := make([]byte, domainLen)
-		c.Read(domain)
-		host = string(domain)
+		if _, err := io.ReadFull(r, field[:]); err != nil {
+			return "", 0, err
+		}
+		size = int(field[0])
 	default:
+		return "", 0, errors.New("unsupported SOCKS address")
+	}
+	data := make([]byte, size+2)
+	if _, err := io.ReadFull(r, data); err != nil {
+		return "", 0, err
+	}
+	port := binary.BigEndian.Uint16(data[size:])
+	if kind == domainName {
+		return string(data[:size]), port, nil
+	}
+	return net.IP(data[:size]).String(), port, nil
+}
+
+func (s *Sock5ModeServer) doConnect(c net.Conn, command uint8) {
+	host, port, err := readSOCKSTarget(c)
+	if err != nil {
 		s.sendReply(c, addrTypeNotSupported)
 		return
 	}
-
-	var port uint16
-	binary.Read(c, binary.BigEndian, &port)
 	// connect to host
 	addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	var ltype string
@@ -146,7 +156,7 @@ func (s *Sock5ModeServer) doConnect(c net.Conn, command uint8) {
 	return
 }
 
-//conn
+// conn
 func (s *Sock5ModeServer) handleConnect(c net.Conn) {
 	s.doConnect(c, connectMethod)
 }
@@ -175,32 +185,12 @@ func (s *Sock5ModeServer) sendUdpReply(writeConn net.Conn, c net.Conn, rep uint8
 
 func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	defer c.Close()
-	addrType := make([]byte, 1)
-	c.Read(addrType)
-	var host string
-	switch addrType[0] {
-	case ipV4:
-		ipv4 := make(net.IP, net.IPv4len)
-		c.Read(ipv4)
-		host = ipv4.String()
-	case ipV6:
-		ipv6 := make(net.IP, net.IPv6len)
-		c.Read(ipv6)
-		host = ipv6.String()
-	case domainName:
-		var domainLen uint8
-		binary.Read(c, binary.BigEndian, &domainLen)
-		domain := make([]byte, domainLen)
-		c.Read(domain)
-		host = string(domain)
-	default:
+	host, port, err := readSOCKSTarget(c)
+	if err != nil {
 		s.sendReply(c, addrTypeNotSupported)
 		return
 	}
-	//读取端口
-	var port uint16
-	binary.Read(c, binary.BigEndian, &port)
-	logs.Warn(host, string(port))
+	logs.Trace("SOCKS5 UDP associate %s:%d", host, port)
 	replyAddr, err := net.ResolveUDPAddr("udp", s.task.ServerIp+":0")
 	if err != nil {
 		logs.Error("build local reply addr error", err)
@@ -216,16 +206,19 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	s.sendUdpReply(c, reply, succeeded, common.GetServerIpByClientIp(c.RemoteAddr().(*net.TCPAddr).IP))
 	defer reply.Close()
 	// new a tunnel to client
-	link := conn.NewLink("udp5", "", s.task.Client.Cnf.Crypt, s.task.Client.Cnf.Compress, c.RemoteAddr().String(), false)
+	cfg := s.task.Client.Config()
+	link := conn.NewLink("udp5", "", cfg.Crypt, cfg.Compress, c.RemoteAddr().String(), false)
 	target, err := s.bridge.SendLinkInfo(s.task.Client.Id, link, s.task)
 	if err != nil {
 		logs.Warn("get connection from client id %d  error %s", s.task.Client.Id, err.Error())
 		return
 	}
 
-	var clientAddr net.Addr
-	// copy buffer
+	source := make(chan net.Addr, 1)
+	// Publish the return address before sending the first datagram.
 	go func() {
+		defer close(source)
+		var clientAddr net.Addr
 		b := common.BufPoolUdp.Get().([]byte)
 		defer common.BufPoolUdp.Put(b)
 		defer c.Close()
@@ -238,6 +231,7 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 			}
 			if clientAddr == nil {
 				clientAddr = laddr
+				source <- laddr
 			}
 			if _, err := target.Write(b[:n]); err != nil {
 				logs.Error("write data to client error", err.Error())
@@ -247,18 +241,23 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	}()
 
 	go func() {
-		var l int32
+		clientAddr, ok := <-source
+		if !ok {
+			return
+		}
+		var length [4]byte
 		b := common.BufPoolUdp.Get().([]byte)
 		defer common.BufPoolUdp.Put(b)
 		defer c.Close()
 		for {
-			if err := binary.Read(target, binary.LittleEndian, &l); err != nil || l >= common.PoolSizeUdp || l <= 0 {
-				logs.Warn("read len bytes error", err.Error())
+			if _, err := io.ReadFull(target, length[:]); err != nil {
 				return
 			}
-			binary.Read(target, binary.LittleEndian, b[:l])
-			if err != nil {
-				logs.Warn("read data form client error", err.Error())
+			l := binary.LittleEndian.Uint32(length[:])
+			if l == 0 || l > uint32(len(b)) {
+				return
+			}
+			if _, err := io.ReadFull(target, b[:l]); err != nil {
 				return
 			}
 			if _, err := reply.WriteTo(b[:l], clientAddr); err != nil {
@@ -280,7 +279,7 @@ func (s *Sock5ModeServer) handleUDP(c net.Conn) {
 	}
 }
 
-//new conn
+// new conn
 func (s *Sock5ModeServer) handleConn(c net.Conn) {
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(c, buf); err != nil {
@@ -297,12 +296,13 @@ func (s *Sock5ModeServer) handleConn(c net.Conn) {
 	nMethods := buf[1]
 
 	methods := make([]byte, nMethods)
-	if len, err := c.Read(methods); len != int(nMethods) || err != nil {
+	if _, err := io.ReadFull(c, methods); err != nil {
 		logs.Warn("wrong method")
 		c.Close()
 		return
 	}
-	if (s.task.Client.Cnf.U != "" && s.task.Client.Cnf.P != "") || (s.task.MultiAccount != nil && len(s.task.MultiAccount.AccountMap) > 0) {
+	cfg := s.task.Client.Config()
+	if (cfg.U != "" && cfg.P != "") || (s.task.MultiAccount != nil && len(s.task.MultiAccount.AccountMap) > 0) {
 		buf[1] = UserPassAuth
 		c.Write(buf)
 		if err := s.Auth(c); err != nil {
@@ -317,7 +317,7 @@ func (s *Sock5ModeServer) handleConn(c net.Conn) {
 	s.handleRequest(c)
 }
 
-//socks5 auth
+// socks5 auth
 func (s *Sock5ModeServer) Auth(c net.Conn) error {
 	header := []byte{0, 0}
 	if _, err := io.ReadAtLeast(c, header, 2); err != nil {
@@ -350,8 +350,8 @@ func (s *Sock5ModeServer) Auth(c net.Conn) error {
 			return errors.New("验证不通过")
 		}
 	} else {
-		U = s.task.Client.Cnf.U
-		P = s.task.Client.Cnf.P
+		cfg := s.task.Client.Config()
+		U, P = cfg.U, cfg.P
 	}
 
 	if string(user) == U && string(pass) == P {
@@ -367,29 +367,29 @@ func (s *Sock5ModeServer) Auth(c net.Conn) error {
 	}
 }
 
-//start
-func (s *Sock5ModeServer) Start() error {
-	return conn.NewTcpListenerAndProcess(s.task.ServerIp+":"+strconv.Itoa(s.task.Port), func(c net.Conn) {
+// start
+func (s *Sock5ModeServer) Start() error { return runTask(s) }
+
+func (s *Sock5ModeServer) prepare() (func() error, error) {
+	return s.bind(func(c net.Conn) {
 		if err := s.CheckFlowAndConnNum(s.task.Client); err != nil {
 			logs.Warn("client id %d, task id %d, error %s, when socks5 connection", s.task.Client.Id, s.task.Id, err.Error())
 			c.Close()
 			return
 		}
-		logs.Trace("New socks5 connection,client %d,remote address %s", s.task.Client.Id, c.RemoteAddr())
+		if common.TraceEnabled() {
+			logs.Trace("New socks5 connection,client %d,remote address %s", s.task.Client.Id, c.RemoteAddr())
+		}
+		defer s.task.Client.AddConn()
+		defer c.Close()
 		s.handleConn(c)
-		s.task.Client.AddConn()
-	}, &s.listener)
+	})
 }
 
-//new
+// new
 func NewSock5ModeServer(bridge NetBridge, task *file.Tunnel) *Sock5ModeServer {
 	s := new(Sock5ModeServer)
 	s.bridge = bridge
 	s.task = task
 	return s
-}
-
-//close
-func (s *Sock5ModeServer) Close() error {
-	return s.listener.Close()
 }

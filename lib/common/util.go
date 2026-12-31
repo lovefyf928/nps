@@ -145,7 +145,7 @@ func FileExists(name string) bool {
 
 //Judge whether the TCP port can open normally
 func TestTcpPort(port int) bool {
-	l, err := net.ListenTCP("tcp", &net.TCPAddr{net.ParseIP("0.0.0.0"), port, ""})
+	l, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4zero, Port: port})
 	defer func() {
 		if l != nil {
 			l.Close()
@@ -159,7 +159,7 @@ func TestTcpPort(port int) bool {
 
 //Judge whether the UDP port can open normally
 func TestUdpPort(port int) bool {
-	l, err := net.ListenUDP("udp", &net.UDPAddr{net.ParseIP("0.0.0.0"), port, ""})
+	l, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
 	defer func() {
 		if l != nil {
 			l.Close()
@@ -258,8 +258,10 @@ func FormatAddress(s string) string {
 
 //get address from the complete address
 func GetIpByAddr(addr string) string {
-	arr := strings.Split(addr, ":")
-	return arr[0]
+	if i := strings.IndexByte(addr, ':'); i >= 0 {
+		return addr[:i]
+	}
+	return addr
 }
 
 //get port from the complete address
@@ -387,7 +389,7 @@ func BytesToNum(b []byte) int {
 }
 
 //get the length of the sync map
-func GeSynctMapLen(m sync.Map) int {
+func GeSynctMapLen(m *sync.Map) int {
 	var c int
 	m.Range(func(key, value interface{}) bool {
 		c++

@@ -47,6 +47,7 @@ func main() {
 		level = "7"
 	}
 	logs.Reset()
+	common.SetLogLevel(level)
 	logs.EnableFuncCallDepth(true)
 	logs.SetLogFuncCallDepth(3)
 	logPath := beego.AppConfig.String("log_path")

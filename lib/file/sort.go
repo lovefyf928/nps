@@ -1,41 +1,45 @@
 package file
 
 import (
-	"reflect"
 	"sort"
 	"sync"
 )
 
-// A data structure to hold a key/value pair.
-type Pair struct {
-	key        string //sort key
-	cId        int
-	order      string
-	clientFlow *Flow
-}
-
-// A slice of Pairs that implements sort.Interface to sort by Value.
-type PairList []*Pair
-
-func (p PairList) Swap(i, j int) { p[i], p[j] = p[j], p[i] }
-func (p PairList) Len() int      { return len(p) }
-func (p PairList) Less(i, j int) bool {
-	if p[i].order == "desc" {
-		return reflect.ValueOf(*p[i].clientFlow).FieldByName(p[i].key).Int() < reflect.ValueOf(*p[j].clientFlow).FieldByName(p[j].key).Int()
+// Snapshot each value once. Comparing a live counter can change the order
+// in the middle of a sort and copying a Flow also copies its mutex.
+func sortClientByKey(m *sync.Map, sortKey, order string) []int {
+	type pair struct {
+		id    int
+		value int64
 	}
-	return reflect.ValueOf(*p[i].clientFlow).FieldByName(p[i].key).Int() > reflect.ValueOf(*p[j].clientFlow).FieldByName(p[j].key).Int()
-}
-
-// A function to turn a map into a PairList, then sort and return it.
-func sortClientByKey(m sync.Map, sortKey, order string) (res []int) {
-	p := make(PairList, 0)
+	var values []pair
 	m.Range(func(key, value interface{}) bool {
-		p = append(p, &Pair{sortKey, value.(*Client).Id, order, value.(*Client).Flow})
+		flow := value.(*Client).Flow.Snapshot()
+		p := pair{id: key.(int)}
+		switch sortKey {
+		case "InletFlow":
+			p.value = flow.InletFlow
+		case "ExportFlow":
+			p.value = flow.ExportFlow
+		case "FlowLimit":
+			p.value = flow.FlowLimit
+		}
+		values = append(values, p)
 		return true
 	})
-	sort.Sort(p)
-	for _, v := range p {
-		res = append(res, v.cId)
+	sort.Slice(values, func(i, j int) bool {
+		a, b := values[i], values[j]
+		if a.value == b.value {
+			return a.id < b.id
+		}
+		if order == "desc" {
+			return a.value < b.value
+		}
+		return a.value > b.value
+	})
+	keys := make([]int, len(values))
+	for i, p := range values {
+		keys[i] = p.id
 	}
-	return
+	return keys
 }

@@ -44,6 +44,7 @@ var (
 func main() {
 	flag.Parse()
 	logs.Reset()
+	common.SetLogLevel(*logLevel)
 	logs.EnableFuncCallDepth(true)
 	logs.SetLogFuncCallDepth(3)
 	if *ver {

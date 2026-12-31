@@ -1,11 +1,14 @@
 package file
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"ehang.io/nps/lib/common"
 	"ehang.io/nps/lib/rate"
 	"github.com/pkg/errors"
 )
@@ -20,8 +23,37 @@ type Flow struct {
 func (s *Flow) Add(in, out int64) {
 	s.Lock()
 	defer s.Unlock()
-	s.InletFlow += int64(in)
-	s.ExportFlow += int64(out)
+	s.InletFlow += in
+	s.ExportFlow += out
+}
+
+// FlowSnapshot keeps the values coherent without copying a live mutex.
+type FlowSnapshot struct {
+	ExportFlow int64
+	InletFlow  int64
+	FlowLimit  int64
+}
+
+func (s *Flow) Snapshot() FlowSnapshot {
+	s.RLock()
+	defer s.RUnlock()
+	return FlowSnapshot{s.ExportFlow, s.InletFlow, s.FlowLimit}
+}
+
+func (s *Flow) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.Snapshot())
+}
+
+func (s *Flow) SetTotals(in, out int64) {
+	s.Lock()
+	s.InletFlow, s.ExportFlow = in, out
+	s.Unlock()
+}
+
+func (s *Flow) SetLimit(limit int64) {
+	s.Lock()
+	s.FlowLimit = limit
+	s.Unlock()
 }
 
 type Config struct {
@@ -72,20 +104,59 @@ func NewClient(vKey string, noStore bool, noDisplay bool) *Client {
 	}
 }
 
-func (s *Client) CutConn() {
-	atomic.AddInt32(&s.NowConn, 1)
+// SetRateLimit converts the configured KiB/s once and keeps the same limiter
+// for active connections when the client is edited.
+func (s *Client) SetRateLimit(kib int) error {
+	if kib < 0 || int64(kib) > math.MaxInt64/1024 {
+		return errors.New("invalid rate limit")
+	}
+	s.RateLimit = kib
+	if s.Rate == nil {
+		s.Rate = rate.NewRate(int64(kib) * 1024)
+		s.Rate.Start()
+	} else {
+		s.Rate.SetLimit(int64(kib) * 1024)
+	}
+	return nil
 }
 
 func (s *Client) AddConn() {
 	atomic.AddInt32(&s.NowConn, -1)
 }
 
+func (s *Client) ConnCount() int32 {
+	return atomic.LoadInt32(&s.NowConn)
+}
+
 func (s *Client) GetConn() bool {
-	if s.MaxConn == 0 || int(s.NowConn) < s.MaxConn {
-		s.CutConn()
-		return true
+	s.RLock()
+	defer s.RUnlock()
+	for {
+		n := s.ConnCount()
+		if s.MaxConn != 0 && int(n) >= s.MaxConn {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&s.NowConn, n, n+1) {
+			return true
+		}
 	}
-	return false
+}
+
+func (s *Client) Config() Config {
+	s.RLock()
+	defer s.RUnlock()
+	return *s.Cnf
+}
+
+// Shadow NowConn so the encoder never reads it non-atomically.
+func (s *Client) MarshalJSON() ([]byte, error) {
+	type wire Client
+	s.RLock()
+	defer s.RUnlock()
+	return json.Marshal(struct {
+		*wire
+		NowConn int32
+	}{(*wire)(s), s.ConnCount()})
 }
 
 func (s *Client) HasTunnel(t *Tunnel) (exist bool) {
@@ -146,6 +217,19 @@ type Tunnel struct {
 	sync.RWMutex
 }
 
+func (s *Tunnel) Enabled() bool {
+	s.RLock()
+	defer s.RUnlock()
+	return s.Status
+}
+
+func (s *Tunnel) MarshalJSON() ([]byte, error) {
+	type wire Tunnel
+	s.RLock()
+	defer s.RUnlock()
+	return json.Marshal((*wire)(s))
+}
+
 type Health struct {
 	HealthCheckTimeout  int
 	HealthMaxFail       int
@@ -190,7 +274,41 @@ type MultiAccount struct {
 	AccountMap map[string]string // multi account and pwd
 }
 
+// Target health changes, round robin selection and persistence share one lock.
+func (s *Target) MarshalJSON() ([]byte, error) {
+	type wire Target
+	s.RLock()
+	defer s.RUnlock()
+	return json.Marshal((*wire)(s))
+}
+
+func (s *Target) SetHealth(h *Health, addr string, online bool) {
+	if s == nil || addr == "" || !strings.Contains(s.TargetStr, addr) {
+		return
+	}
+	s.Lock()
+	defer s.Unlock()
+	if s.TargetArr == nil {
+		s.TargetArr = common.TrimArr(strings.Split(s.TargetStr, "\n"))
+	}
+	if online {
+		if common.IsArrContains(h.HealthRemoveArr, addr) {
+			h.HealthRemoveArr = common.RemoveArrVal(h.HealthRemoveArr, addr)
+			if !common.IsArrContains(s.TargetArr, addr) {
+				s.TargetArr = append(s.TargetArr, addr)
+			}
+		}
+	} else if common.IsArrContains(s.TargetArr, addr) {
+		s.TargetArr = common.RemoveArrVal(s.TargetArr, addr)
+		if !common.IsArrContains(h.HealthRemoveArr, addr) {
+			h.HealthRemoveArr = append(h.HealthRemoveArr, addr)
+		}
+	}
+}
+
 func (s *Target) GetRandomTarget() (string, error) {
+	s.Lock()
+	defer s.Unlock()
 	if s.TargetArr == nil {
 		s.TargetArr = strings.Split(s.TargetStr, "\n")
 	}
@@ -200,8 +318,6 @@ func (s *Target) GetRandomTarget() (string, error) {
 	if len(s.TargetArr) == 0 {
 		return "", errors.New("all inward-bending targets are offline")
 	}
-	s.Lock()
-	defer s.Unlock()
 	if s.nowIndex >= len(s.TargetArr)-1 {
 		s.nowIndex = -1
 	}
